@@ -279,7 +279,7 @@ class JobCard(QFrame):
         outer.setContentsMargins(10, 10, 8, 10)
         outer.setSpacing(12)
         self.thumb = Thumbnail(104, 7, 'mdi6.playlist-play' if job['options'].get('playlist')
-                               else 'mdi6.youtube')
+                               else 'mdi6.play-box-outline')
         outer.addWidget(self.thumb, 0, Qt.AlignTop)
 
         body = QVBoxLayout()

@@ -231,7 +231,7 @@ class MacTube(QMainWindow):
         row = QHBoxLayout(frame)
         row.setContentsMargins(16, 16, 16, 16)
         row.setSpacing(18)
-        self.thumb = Thumbnail(304, 10, 'mdi6.youtube')
+        self.thumb = Thumbnail(304, 10, 'mdi6.play-box-outline')
         row.addWidget(self.thumb, 0, Qt.AlignTop)
         text = QVBoxLayout()
         text.setSpacing(6)
@@ -549,6 +549,7 @@ class MacTube(QMainWindow):
             if widget:
                 widget.deleteLater()
         self.chip_values = {}
+        self.chip_short = {}   # class -> short side of the stream yt-dlp will pick for it
         video = self.settings['mode'] == 'video'
         info = self.info if self.info and not self.preview_playlist else None
         chips: list[tuple[Chip, object]] = []
@@ -556,6 +557,7 @@ class MacTube(QMainWindow):
         if video:
             if info:
                 choices = quality_choices(info, self._compatible_active())
+                self.chip_short = {c['height']: c['short'] for c in choices}
                 if choices:
                     top = choices[0]
                     chips.append((Chip('Best', f'{top["label"]} · {size_text(top["size"], top["exact"])}'), None))
@@ -615,8 +617,8 @@ class MacTube(QMainWindow):
         if cap is None:
             return None
         heights = sorted((v for v in self.chip_values.values() if isinstance(v, int)), reverse=True)
-        for h in heights:
-            if h <= cap:
+        for h in heights:   # the option whose stream `-S res:<cap>` would actually download
+            if self.chip_short.get(h, h) <= cap:
                 return h
         return heights[-1] if heights else None
 
@@ -1244,6 +1246,8 @@ def friendly_error(error: str) -> str:
         return 'This video is unavailable.'
     if 'requested format is not available' in lower:
         return 'That quality isn’t available — choose another one.'
+    if 'http error 403' in lower or 'forbidden' in lower:
+        return 'YouTube refused the request (403). Retry; if it keeps happening, run: brew upgrade yt-dlp'
     if 'no space left' in lower:
         return 'The disk is full.'
     if 'unable to download' in lower or 'timed out' in lower or 'connection' in lower:

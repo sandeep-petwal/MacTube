@@ -29,7 +29,8 @@ STAGES = {'Merger': 'Merging video and audio', 'ExtractAudio': 'Converting audio
           'FFmpegVideoRemuxer': 'Remuxing video', 'EmbedSubtitle': 'Embedding subtitles',
           'FFmpegEmbedSubtitle': 'Embedding subtitles', 'EmbedThumbnail': 'Embedding cover art',
           'Metadata': 'Writing metadata', 'FFmpegMetadata': 'Writing metadata',
-          'MoveFiles': 'Finishing', 'FixupM4a': 'Fixing container', 'FixupM3u8': 'Fixing container'}
+          'MoveFiles': 'Finishing', 'FixupM4a': 'Fixing container', 'FixupM3u8': 'Fixing container',
+          'ThumbnailsConvertor': 'Preparing cover art', 'FFmpegThumbnailsConvertor': 'Preparing cover art'}
 
 
 def missing_dependencies() -> list[str]:
@@ -112,16 +113,20 @@ def build_command(url: str, options: dict, paths_file: Path | None = None) -> li
     elif audio_mode:
         cmd += ['-f', 'ba[ext=m4a]/ba/b' if afmt == 'M4A' else 'ba/b'] + _audio_extract(afmt)
     else:
-        height = options.get('max_height')
-        cap = f'[height<={int(height)}]' if height else ''
+        # The quality cap is a class (1080, 720, …). 'res:N' prefers the best stream whose SHORT side
+        # is ≤ N, which handles widescreen films (2048×858) and vertical Shorts (1080×1920)
+        # correctly, unlike a [height<=N] filter. preview._video_rank mirrors this order.
+        cap = options.get('max_height')
+        res = f'res:{int(cap)}' if cap else 'res'
         if vfmt == 'WEBM':
-            cmd += ['-f', f'bv*{cap}[ext=webm]+ba[ext=webm]/bv*{cap}+ba/b{cap}/b',
-                    '-S', 'res,fps,vcodec:vp9,acodec:opus']
+            cmd += ['-f', 'bv*[ext=webm]+ba[ext=webm]/bv*+ba/b', '-S', f'{res},fps,vcodec:vp9,acodec:opus']
         else:
-            cmd += ['-f', f'bv*{cap}+ba/b{cap}/bv*+ba/b']
+            cmd += ['-f', 'bv*+ba/b']
             if vfmt == 'MP4' and options.get('compatible', True):
-                # Highest resolution first; at equal resolution prefer H.264/AAC (QuickTime-playable).
-                cmd += ['-S', 'res,fps,vcodec:h264,acodec:aac']
+                # At equal resolution and frame rate prefer H.264/AAC (QuickTime-playable).
+                cmd += ['-S', f'{res},fps,vcodec:h264,acodec:aac']
+            else:
+                cmd += ['-S', f'{res},fps']
         cmd += ['--merge-output-format', vfmt.lower()]
         if vfmt == 'MP4':
             cmd += ['--remux-video', 'mp4']
@@ -214,7 +219,10 @@ class ProgressTracker:
 
     @property
     def percent(self) -> float:
-        item_fraction = 1.0 if self.stage not in ('Starting', 'Downloading') else self._item_fraction()
+        # Post-processing (merge, convert…) means this item's streams are done, but some
+        # processors (thumbnail conversion) run BEFORE any stream starts: those mustn't count.
+        post = self.stage not in ('Starting', 'Downloading') and (self.current or self.done)
+        item_fraction = 1.0 if post else self._item_fraction()
         return max(0.0, min(100.0, (self.item - 1 + item_fraction) / max(1, self.items) * 100))
 
     @property
