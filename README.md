@@ -1,48 +1,55 @@
-# MacTube Pro — enhanced edition
+# MacTube Pro
 
-Mac-friendly, local Tkinter GUI over `yt-dlp` and FFmpeg. Download only media you have permission to download and follow platform terms.
+A local macOS app for downloading YouTube videos, audio and playlists. The interface is built with Qt (PySide6) and uses `yt-dlp` and FFmpeg to do the downloading. Only download media you have permission to download, and follow the platform's terms.
 
-## Install on your Mac
-
-Your Apple system Python 3.9 / Tk 8.5 produced a blank window. **Use Python 3.13 and `python-tk@3.13`** instead.
+## Install
 
 ```bash
-brew install python@3.13 python-tk@3.13 yt-dlp ffmpeg
-python3.13 -m pip install Pillow
-python3.13 -m tkinter
-python3.13 mactube.py
+brew install python@3.13 yt-dlp ffmpeg
 ```
 
-Homebrew Python may be externally managed (PEP 668). If `pip install Pillow` is rejected, create a virtual environment instead:
+Then double-click **`run.command`** in Finder. The first time, it creates `.venv` and installs the Python packages from `requirements.txt` (PySide6 and qtawesome, about 150 MB). After that it starts immediately.
+
+To do the same thing from a terminal:
 
 ```bash
 python3.13 -m venv .venv
-.venv/bin/python -m pip install Pillow
+.venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python mactube.py
 ```
 
-The Finder launcher `run.command` automatically uses `.venv/bin/python` when a virtual environment exists; otherwise it uses `python3.13`. Double-click `run.command` in Finder to launch MacTube.
+This folder is shared between two macOS accounts. `run.command` creates files with group write permission, and `FixMacTube.command` fixes the permissions if a file ever becomes unwritable for the other account.
 
-## Using the enhanced UI
+## Using it
 
-1. Paste a YouTube URL and click **Preview video**. Network access is necessary; yt-dlp returns formats and metadata.
-2. View the thumbnail, title/channel, available streams, resolutions, codecs, and per-format size estimates.
-3. Leave **Automatic** selected to let MacTube choose streams using the **Maximum resolution (Automatic)** setting. To choose a specific stream, select its row. MacTube disables the resolution limit and switches to a compatible output format if needed. Use **Switch to Automatic** to return to automatic selection.
-4. Set the output folder, then click **Download now** or add items to the queue.
-5. Track percentage and downloaded bytes under the tabs. For split video/audio downloads, these values represent the **current stream**, and may restart when the next stream begins. Postprocessing/merging can take longer after 100%.
+1. Paste a link. MacTube loads the preview automatically. If the box is empty when you switch to MacTube, a YouTube link on the clipboard is pasted in for you.
+2. The title and thumbnail appear almost immediately. The available qualities and their file sizes appear a few seconds later.
+3. Choose **Video** or **Audio only**, a format, and a quality. Each quality shows the real size of the file you'll get. **All streams…** lets you pick an exact codec or bitrate.
+4. Leave **Play in QuickTime & Finder** on to get H.264/AAC MP4 files that play in macOS without extra software. Above 1080p, YouTube only offers VP9 or AV1. For those files, use IINA or VLC.
+5. Music (Audio only: MP3, M4A or Original) **always** gets album art embedded. The video thumbnail is centre-cropped to a square, which suits Apple Music and Finder. After each download MacTube checks the file and shows "album art ✓", or a warning if the art couldn't be added. "Original" keeps the source audio without re-encoding, saved as `.opus` or `.m4a`, because the `.webm` format YouTube uses can't hold album art.
+6. For playlists, tick the videos you want. For a link to a video inside a playlist, you can choose to download just that video or the whole playlist.
+7. Press **Download** (⌘↩). Downloads run in parallel (1–4, set at the bottom of the panel). Each one has its own progress bar, which covers video, audio, merging and playlist items as a single percentage, plus a cancel button.
+8. When a download finishes, you can open the file, show it in Finder, or retry it if it failed. Retrying continues a partial download. If MacTube is in the background, you get a macOS notification.
+
+## Saved data
+
+Each Mac account has its own data:
+- **`~/.mactube-pro/`** holds `settings.json` (saved as soon as you change a setting), `queue.json` (the downloads list), and `download-archive.txt` (used by "Skip videos I already downloaded").
+- Window size and position are stored by Qt, in the account's Library/Preferences folder.
+
+If you quit with downloads still running, they're kept in the list and paused. Press ▶ to resume them.
 
 ## Size accuracy
 
-`yt-dlp` reports either `filesize` (known stream size), `filesize_approx` (~), or no size (`Unknown`). Summed video+audio sizes are stream sizes; final output files may differ due to remuxing/transcoding, audio conversion, container metadata, subtitle and thumbnail embedding. Size is not guaranteed to be exact. For MP3 transcoding, source audio size is **not** the final MP3 size.
+Sizes come from YouTube through yt-dlp. A size with `~` in front is YouTube's estimate. Video sizes include the audio track. The final file can be slightly bigger because of embedded cover art, tags and subtitles. MP3 files are converted from the original audio, so their final size differs from the size of the source stream.
 
-## Layout
+## Files
 
-- `mactube.py`: Tkinter interface, preview/format selection, queue
-- `preview.py`: metadata inspection, format sizes, thumbnails
-- `downloader.py`: yt-dlp commands, byte-progress parsing, cancellation
-- `config.py`: preferences and URL validation
-- `run.command`: Finder launcher using Python 3.13
+- `mactube.py`: main window, preview flow, download queue
+- `widgets.py`: reusable widgets (download cards, quality options, streams dialog, playlist picker)
+- `theme.py`: dark theme colours, stylesheet, icons
+- `preview.py`: metadata, per-resolution quality choices, sizes, thumbnails
+- `downloader.py`: yt-dlp command builder, overall progress tracking, cancel
+- `config.py`: settings, saved queue, URL helpers
 
-Stored settings and skip-download archive: `~/.mactube-pro/`.
-
-If thumbnails are blank, check that Pillow is installed for the **same Python interpreter** you use to run the GUI. Playlist inspection uses flat metadata, so per-video formats aren't shown for entire playlists.
+If the app fails to start, the error is written to `~/mactube-startup-error.log`.
