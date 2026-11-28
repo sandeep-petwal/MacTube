@@ -105,9 +105,31 @@ def _audio_rank(f: dict, compatible: bool):
             _number(f.get('abr') or f.get('tbr')))
 
 
+CLASSES = (144, 240, 360, 480, 720, 1080, 1440, 2160, 4320)
+
+
+def short_side(f: dict) -> int:
+    """yt-dlp's 'res' sort field: the smaller of width and height."""
+    w, h = int(_number(f.get('width'))), int(_number(f.get('height')))
+    return min(w, h) if w and h else h or w
+
+
+def quality_class(f: dict) -> int:
+    """YouTube's quality label (1080, 720, …) for a stream.
+
+    Uses the short side, but also the long side for wide frames, so a 2048×858
+    film counts as 1080p and a 1080×1920 Short as 1080p, like YouTube labels them.
+    """
+    w, h = int(_number(f.get('width'))), int(_number(f.get('height')))
+    basis = max(min(w, h), max(w, h) * 9 / 16) if w and h else (h or w)
+    return max((c for c in CLASSES if c <= basis * 1.1), default=CLASSES[0])
+
+
 def _video_rank(f: dict, compatible: bool):
+    # Same order as downloader.build_command's  -S res:N,fps,vcodec:h264,acodec:aac
     h264 = str(f.get('vcodec') or '').startswith('avc')
-    return (_number(f.get('fps')), h264 if compatible else 0, *_plain(f), _number(f.get('tbr')))
+    return (short_side(f), _number(f.get('fps')), h264 if compatible else 0, *_plain(f),
+            _number(f.get('tbr')))
 
 
 def best_audio(info: dict, compatible: bool = True) -> dict | None:
@@ -116,22 +138,25 @@ def best_audio(info: dict, compatible: bool = True) -> dict | None:
 
 
 def quality_choices(info: dict, compatible: bool = True) -> list[dict]:
-    """One choice per available resolution, mirroring what yt-dlp will pick.
+    """One choice per quality class (1080p, 720p, …), mirroring what yt-dlp will pick.
 
-    downloader.build_command sorts with ``res,fps,vcodec:h264,acodec:aac`` in
-    compatible mode, so the stream chosen here per height is the one that
-    will actually download and the size shown matches it.
+    A choice's ``height`` is the class, which downloader.build_command passes as
+    ``-S res:<class>``: yt-dlp then takes the best stream whose short side is at
+    most the class. The same rule picks the stream here, so the size shown is
+    the size of the file you get.
     """
-    videos = [f for f in info.get('formats') or [] if _is_video(f) and f.get('height')]
+    videos = [f for f in info.get('formats') or [] if _is_video(f) and (f.get('height') or f.get('width'))]
     audio = best_audio(info, compatible)
-    by_height: dict[int, dict] = {}
-    for f in videos:
-        h = int(f['height'])
-        if h not in by_height or _video_rank(f, compatible) > _video_rank(by_height[h], compatible):
-            by_height[h] = f
-    choices = []
-    for h in sorted(by_height, reverse=True):
-        f = by_height[h]
+    choices, seen = [], set()
+    for cls in sorted({quality_class(f) for f in videos}, reverse=True):
+        eligible = [f for f in videos if short_side(f) <= cls]
+        if not eligible:
+            continue
+        f = max(eligible, key=lambda v: _video_rank(v, compatible))
+        if f['format_id'] in seen:        # e.g. a 2560×1072 stream fits both 1440p and 1080p
+            continue
+        seen.add(f['format_id'])
+        h = cls
         size, exact = size_of(f)
         if f.get('acodec') in (None, 'none'):
             a_size, a_exact = size_of(audio)
@@ -140,7 +165,7 @@ def quality_choices(info: dict, compatible: bool = True) -> list[dict]:
         fps = round(_number(f.get('fps')))
         badge = '8K' if h >= 4320 else '4K' if h >= 2160 else '2K' if h >= 1440 else \
             'HD' if h >= 720 else ''
-        choices.append({'height': h, 'label': f'{h}p' + (str(fps) if fps > 30 else ''),
+        choices.append({'height': h, 'short': short_side(f), 'label': f'{h}p' + (str(fps) if fps > 30 else ''),
                         'badge': badge, 'size': size, 'exact': exact,
                         'codec': str(f.get('vcodec') or '').split('.')[0]})
     return choices
