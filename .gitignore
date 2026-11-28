@@ -1,3 +1,6 @@
-
 .DS_Store
-__pycache__
+__pycache__/
+.venv/
+
+# Local AI-assistant notes; never committed.
+CLAUDE.md

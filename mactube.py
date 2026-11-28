@@ -1,745 +1,1278 @@
-"""MacTube Pro — Tkinter desktop downloader. Run with python3.13 mactube.py."""
+"""MacTube Pro — desktop YouTube downloader for macOS (PySide6 UI over yt-dlp + ffmpeg).
+
+Run with:  .venv/bin/python mactube.py   (or double-click run.command)
+"""
 from __future__ import annotations
 
-import io
-import os
-import queue
-import shutil
-import subprocess
 import sys
-import threading
-import tkinter as tk
 import traceback
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-
-from config import FORMATS, QUALITIES, load_settings, save_settings, valid_url
-from downloader import DownloadRunner, missing_dependencies
-from preview import describe_formats, human_bytes, inspect_video, load_thumbnail, thumbnail_url
 
 try:
-    from PIL import Image, ImageTk
-except ImportError:
-    Image = ImageTk = None
+    from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QTimer, Signal
+    from PySide6.QtGui import QColor, QGuiApplication, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+    from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
+                                   QGridLayout, QHBoxLayout, QLineEdit, QMainWindow, QMessageBox,
+                                   QPlainTextEdit, QScrollArea, QSplitter,
+                                   QStackedWidget, QVBoxLayout, QWidget)
+except ImportError:  # pragma: no cover - friendly message for a missing dependency
+    sys.exit('PySide6 is not installed for this Python.\n'
+             'Run:  .venv/bin/python -m pip install -r requirements.txt')
 
-BG = '#11151d'
-SURFACE = '#1b222e'
-FIELD = '#141a24'
-CONTROL = '#293548'
-HOVER = '#354762'
-INK = '#edf2fa'
-MUTED = '#a9b7cb'
-BLUE = '#8ab9ff'
-LINE = '#364359'
-ACCENT = '#264f9e'
-SELECTED = '#31558a'
+import subprocess
+import threading
+import time
+import uuid
+from datetime import datetime
 
-AUDIO_FORMATS = ('MP3', 'M4A', 'Original audio')
-PREVIEWED_FORMATS_HELP = 'Choose Automatic or select a specific stream. Sizes marked ~ are estimates.'
+import theme
+from config import (APP_DIR, AUDIO_FORMATS, HEIGHTS, SUB_LANGUAGES, VIDEO_FORMATS, load_queue,
+                    load_settings, playlist_kind, save_queue, save_settings, valid_url)
+from downloader import DownloadRunner, is_audio_job, missing_dependencies
+from preview import (best_audio, describe_formats, format_sizes, human_bytes, human_count,
+                     human_duration, inspect_video, load_image, playlist_entries, quality_choices,
+                     quick_info, size_text, thumbnail_url)
+from widgets import (Chip, ElidedLabel, EmptyState, JobCard, PlaylistPicker, Segmented,
+                     StreamsDialog, Thumbnail, button, card, label, pixmap_from_bytes, tool)
 
-
-def ui_button(parent, label, command, primary=False):
-    style = 'Primary.TButton' if primary else 'TButton'
-    return ttk.Button(parent, text=label, command=command, style=style)
-
-
-def pack_scrollable(widget):
-    scrollbar = ttk.Scrollbar(widget.master, orient='vertical', command=widget.yview)
-    widget.configure(yscrollcommand=scrollbar.set)
-    scrollbar.pack(side='right', fill='y')
-    widget.pack(side='left', fill='both', expand=True)
+HISTORY_LIMIT = 150
 
 
-def card(parent, **kwargs):
-    return tk.Frame(parent, bg=SURFACE, highlightbackground=LINE, highlightthickness=1, **kwargs)
+class Bus(QObject):
+    """Worker threads emit here; Qt delivers the signal on the UI thread."""
+    event = Signal(object)
 
 
-def text(parent, value, size=11, bold=False, color=INK, **kwargs):
-    return tk.Label(parent, text=value, bg=parent.cget('bg'), fg=color,
-                    font=('Helvetica', size, 'bold' if bold else 'normal'), **kwargs)
+def section(text: str):
+    return label(text.upper(), 'sectionTitle')
 
 
-class MacTube:
-    def __init__(self, root):
-        self.root = root
-        root.title('MacTube Pro  ·  Media Downloader')
-        root.geometry('1120x850')
-        root.minsize(850, 710)
-        root.configure(bg=BG)
-        self.messages = queue.Queue()
+def open_path(path: str, reveal: bool = False):
+    subprocess.Popen(['open', '-R', path] if reveal else ['open', path])
+
+
+def notify(title: str, message: str):
+    def quote(s: str) -> str:
+        return s.replace('\\', '\\\\').replace('"', '\\"')
+    subprocess.Popen(['osascript', '-e',
+                      f'display notification "{quote(message[:180])}" with title "{quote(title)}"'],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def app_icon() -> QIcon:
+    size = 256
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(QColor(theme.ACCENT))
+    painter.setPen(Qt.NoPen)
+    painter.drawRoundedRect(16, 16, size - 32, size - 32, 52, 52)
+    glyph = theme.icon('mdi6.tray-arrow-down', '#ffffff').pixmap(150, 150)
+    painter.drawPixmap((size - 150) // 2, (size - 150) // 2 + 4, glyph)
+    painter.end()
+    return QIcon(pix)
+
+
+class MacTube(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('MacTube Pro')
+        self.setMinimumSize(1040, 700)
+        self.bus = Bus()
+        self.bus.event.connect(self.on_event)
         self.settings = load_settings()
-        self.jobs = []
-        self.active = False
-        self.stopping = False
-        self.runner = DownloadRunner(self.emit)
-        self.preview_generation = 0
-        self.preview_url = None
-        self.available_formats = []
-        self.selected_format = None
-        self.preview_photo = None
-        self.spinner_timer = None
-        self.url_var = tk.StringVar()
-        self.folder_var = tk.StringVar(value=self.settings['folder'])
-        self.format_var = tk.StringVar(value=self.settings['format'] if self.settings['format'] in FORMATS else 'MP4')
-        self.quality_var = tk.StringVar(value=self.settings['quality'] if self.settings['quality'] in QUALITIES else 'Best available')
-        self.playlist_var = tk.BooleanVar(value=self.settings['playlist'])
-        self.subtitles_var = tk.BooleanVar(value=self.settings['subtitles'])
-        self.embed_var = tk.BooleanVar(value=self.settings['embed_subtitles'])
-        self.thumbnail_var = tk.BooleanVar(value=self.settings['thumbnail'])
-        self.metadata_var = tk.BooleanVar(value=self.settings['metadata'])
-        self.archive_var = tk.BooleanVar(value=self.settings['archive'])
-        self.language_var = tk.StringVar(value=self.settings['language'])
-        self.status_var = tk.StringVar(value='Ready to download')
-        self.bytes_var = tk.StringVar(value='Downloaded: —')
-        self.speed_var = tk.StringVar(value='Speed: —     ETA: —')
-        self.percent_var = tk.StringVar(value='0.0%')
-        self.preview_title_var = tk.StringVar(value='Your video preview will appear here')
-        self.preview_meta_var = tk.StringVar(value='Paste a YouTube URL above and select Preview')
-        self.format_help_var = tk.StringVar(value='Preview a video to see specific streams and available sizes.')
-        self.queue_count = tk.StringVar(value='0 items')
-        self._styles()
+        self.qsettings = QSettings('MacTube', 'MacTube Pro')
+
+        # Preview state. preview_gen is bumped on every new preview so late results are dropped.
+        self.preview_gen = 0
+        self.preview_url: str | None = None
+        self.preview_playlist = False
+        self.info: dict | None = None
+        self.quick: dict | None = None
+        self.preview_thumb: str | None = None
+        self.custom: dict | None = None          # an exact stream picked in the All streams dialog
+        self.chip_values: dict[Chip, object] = {}
+
+        # Queue state.
+        self.jobs: list[dict] = []
+        self.cards: dict[str, JobCard] = {}
+        self.runners: dict[str, DownloadRunner] = {}
+        self.images: dict[str, object] = {}       # thumbnail url -> QPixmap
+        self.paused = False
+
+        self.url_timer = QTimer(self, singleShot=True, interval=650, timeout=self._auto_preview)
+        self.save_timer = QTimer(self, singleShot=True, interval=400, timeout=self._save_settings)
         self._build()
-        self.format_changed()
+        self._load_settings_into_ui()
+        self._restore_jobs()
         self._check_dependencies()
-        self.url_var.trace_add('write', lambda *_: self.invalidate_preview())
-        self.playlist_var.trace_add('write', lambda *_: self.invalidate_preview())
-        root.after(100, self.drain)
-        root.protocol('WM_DELETE_WINDOW', self.close)
+        geometry = self.qsettings.value('geometry')
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        else:
+            self.resize(1240, 820)
+        QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
 
-    def _styles(self):
-        st = ttk.Style()
-        st.theme_use('clam')
-        st.configure('.', background=SURFACE, foreground=INK, fieldbackground=FIELD,
-                     bordercolor=LINE, lightcolor=LINE, darkcolor=LINE, troughcolor=FIELD,
-                     selectbackground=SELECTED, selectforeground=INK, arrowcolor=INK,
-                     insertcolor=INK, focuscolor=BLUE)
-        st.map('.', foreground=[('disabled', MUTED)])
-        st.configure('TButton', background=CONTROL, padding=(13, 7), font=('Helvetica', 11))
-        st.map('TButton', background=[('disabled', SURFACE), ('pressed', SELECTED), ('active', HOVER)])
-        st.configure('Primary.TButton', background=ACCENT, font=('Helvetica', 11, 'bold'))
-        st.map('Primary.TButton', background=[('disabled', SURFACE), ('pressed', SELECTED), ('active', '#3064bd')])
-        st.configure('TEntry', padding=4)
-        st.configure('TCombobox', padding=4)
-        for style in ('TEntry', 'TCombobox'):
-            st.map(style, fieldbackground=[('disabled', SURFACE), ('readonly', FIELD)],
-                   bordercolor=[('focus', BLUE)])
-        st.map('TCombobox', background=[('active', HOVER)])
-        self.root.option_add('*TCombobox*Listbox.background', FIELD)
-        self.root.option_add('*TCombobox*Listbox.foreground', INK)
-        self.root.option_add('*TCombobox*Listbox.selectBackground', SELECTED)
-        self.root.option_add('*TCombobox*Listbox.selectForeground', INK)
-        st.map('TCheckbutton', indicatorbackground=[('selected', BLUE), ('!selected', FIELD)])
-        st.configure('TNotebook', background=BG)
-        st.configure('TNotebook.Tab', background=CONTROL, padding=(10, 6))
-        st.map('TNotebook.Tab', background=[('selected', SURFACE), ('active', HOVER)])
-        st.configure('Modern.Treeview', font=('Helvetica', 10), rowheight=26,
-                     background=FIELD, fieldbackground=FIELD)
-        st.configure('Modern.Treeview.Heading', background=CONTROL, font=('Helvetica', 10, 'bold'))
-        st.map('Modern.Treeview', background=[('selected', SELECTED)], foreground=[('selected', INK)])
-        st.map('Modern.Treeview.Heading', background=[('active', HOVER)])
-        st.configure('Vertical.TScrollbar', background=CONTROL)
-        st.map('Vertical.TScrollbar', background=[('active', HOVER)])
-        st.configure('Modern.Horizontal.TProgressbar', background=BLUE, thickness=13)
-
-    def _build_scrollable_tab(self, tab, build):
-        canvas = tk.Canvas(tab, bg=BG, highlightthickness=0, yscrollincrement=1)
-        content = tk.Frame(canvas, bg=BG, padx=2, pady=12)
-        window = canvas.create_window(0, 0, window=content, anchor='nw')
-        content.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox(window)))
-        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window, width=event.width))
-        pack_scrollable(canvas)
-
-        def scroll(event, precise=False):
-            if precise:
-                # Tk packs the signed vertical delta into the low 16 bits.
-                delta = event.delta & 0xffff
-                pixels = -(delta if delta < 0x8000 else delta - 0x10000)
-            elif event.num in (4, 5):
-                pixels = -48 if event.num == 4 else 48
-            elif abs(event.delta) >= 120:
-                pixels = -round(event.delta * 48 / 120)
-            else:
-                pixels = -event.delta * 8 if sys.platform == 'darwin' else 0
-            if not pixels:
-                return
-
-            widget = event.widget
-            if isinstance(widget, (ttk.Treeview, tk.Text)):
-                top, bottom = widget.yview()
-                if (pixels < 0 and top > 0) or (pixels > 0 and bottom < 1):
-                    units = max(1, round(abs(pixels) / 26))
-                    if isinstance(widget, tk.Text):
-                        widget.yview_scroll(pixels, 'pixels')
-                    else:
-                        widget.yview_scroll(units if pixels > 0 else -units, 'units')
-                    return 'break'
-
-            canvas.yview_scroll(pixels, 'units')
-            return 'break'
-
-        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
-            tab.bind(sequence, scroll)
-        if tab.tk.call('package', 'vcompare', tab.tk.call('package', 'provide', 'Tk'), '9.0') >= 0:
-            tab.bind('<TouchpadScroll>', lambda event: scroll(event, precise=True))
-
-        def add_scroll_bindings(widget):
-            widget.bindtags((str(tab), *widget.bindtags()))
-            for child in widget.winfo_children():
-                add_scroll_bindings(child)
-
-        build(content)
-        for child in tab.winfo_children():
-            add_scroll_bindings(child)
+    # ------------------------------------------------------------------ layout
 
     def _build(self):
-        outer = tk.Frame(self.root, bg=BG, padx=22, pady=16)
-        outer.pack(fill='both', expand=True)
-        head = tk.Frame(outer, bg=BG)
-        head.pack(fill='x', pady=(0, 13))
-        text(head, 'MacTube', 26, True).pack(side='left')
-        text(head, 'PRO', 10, True, BLUE).pack(side='left', padx=(7, 0), pady=(10, 0))
-        text(head, 'Videos · Audio · Playlists', 11, color=MUTED).pack(side='right', pady=(13, 0))
+        root = QWidget(objectName='root')
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(22, 16, 22, 14)
+        outer.setSpacing(14)
 
-        address = card(outer, padx=15, pady=12)
-        address.pack(fill='x', pady=(0, 12))
-        text(address, 'VIDEO OR PLAYLIST URL', 10, True, MUTED).pack(anchor='w')
-        url_line = tk.Frame(address, bg=SURFACE)
-        url_line.pack(fill='x', pady=(7, 0))
-        self.url_entry = ttk.Entry(url_line, textvariable=self.url_var, font=('Helvetica', 12))
-        self.url_entry.pack(side='left', fill='x', expand=True, ipady=5)
-        self.url_entry.bind('<Return>', lambda _e: self.preview())
-        ui_button(url_line, 'Paste', self.paste).pack(side='left', padx=(9, 6))
-        self.preview_button = ui_button(url_line, 'Preview video', self.preview, True)
-        self.preview_button.pack(side='left')
+        head = QHBoxLayout()
+        logo = label()
+        logo.setPixmap(app_icon().pixmap(30, 30))
+        head.addWidget(logo)
+        head.addSpacing(4)
+        head.addWidget(label('MacTube', 'appName'))
+        badge = label('PRO', 'proBadge')
+        head.addWidget(badge, 0, Qt.AlignVCenter)
+        head.addStretch()
+        head.addWidget(label('Videos  ·  Audio  ·  Playlists', 'faint'))
+        outer.addLayout(head)
 
-        self.tabs = ttk.Notebook(outer)
-        download_tab = tk.Frame(self.tabs, bg=BG)
-        queue_tab = tk.Frame(self.tabs, bg=BG)
-        self.tabs.add(download_tab, text='  Download  ')
-        self.tabs.add(queue_tab, text='  Queue & activity  ')
-        self._build_scrollable_tab(download_tab, self._download_tab)
-        self._build_scrollable_tab(queue_tab, self._queue_tab)
+        self.banner = card('banner')
+        banner_layout = QHBoxLayout(self.banner)
+        banner_layout.setContentsMargins(14, 10, 14, 10)
+        warn = label()
+        warn.setPixmap(theme.icon('mdi6.alert-outline', theme.AMBER).pixmap(18, 18))
+        banner_layout.addWidget(warn)
+        self.banner_text = label('', None, True)
+        banner_layout.addWidget(self.banner_text, 1)
+        self.banner.hide()
+        outer.addWidget(self.banner)
 
-        progress_card = card(outer, padx=15, pady=12)
-        progress_card.pack(side='bottom', fill='x', pady=(12, 0))
-        self.tabs.pack(fill='both', expand=True)
-        progress_header = tk.Frame(progress_card, bg=SURFACE)
-        progress_header.pack(fill='x')
-        tk.Label(progress_header, textvariable=self.status_var, bg=SURFACE, fg=INK,
-                 font=('Helvetica', 11, 'bold')).pack(side='left')
-        tk.Label(progress_header, textvariable=self.percent_var, bg=SURFACE, fg=BLUE,
-                 font=('Helvetica', 12, 'bold')).pack(side='right')
-        self.progress = ttk.Progressbar(progress_card, style='Modern.Horizontal.TProgressbar', maximum=100)
-        self.progress.pack(fill='x', pady=(9, 7))
-        bar = tk.Frame(progress_card, bg=SURFACE)
-        bar.pack(fill='x')
-        tk.Label(bar, textvariable=self.bytes_var, bg=SURFACE, fg=MUTED,
-                 font=('Helvetica', 10)).pack(side='left')
-        tk.Label(bar, textvariable=self.speed_var, bg=SURFACE, fg=MUTED,
-                 font=('Helvetica', 10)).pack(side='right')
-        text(progress_card, 'Progress and bytes refer to the current stream; separate video/audio streams may download in sequence.',
-             9, color=MUTED, anchor='w').pack(fill='x', pady=(8, 0))
+        outer.addWidget(self._build_url_bar())
 
-    def _download_tab(self, parent):
-        preview_card = card(parent, padx=13, pady=13)
-        preview_card.pack(fill='x', pady=(0, 12))
-        preview_row = tk.Frame(preview_card, bg=SURFACE)
-        preview_row.pack(fill='x')
-        thumbnail = tk.Frame(preview_row, bg=FIELD, width=240, height=135)
-        thumbnail.pack(side='left', padx=(0, 14))
-        self.thumbnail_label = tk.Label(thumbnail, text='▶  Video preview', bg=FIELD,
-                                        fg=MUTED, font=('Helvetica', 12, 'bold'))
-        self.thumbnail_label.place(relwidth=1, relheight=1)
-        self.spinner = tk.Canvas(thumbnail, width=36, height=36, bg=FIELD, highlightthickness=0)
-        self.spinner.create_oval(5, 5, 31, 31, outline=LINE, width=3)
-        self.spinner_arc = self.spinner.create_arc(5, 5, 31, 31, outline=BLUE, width=3,
-                                                   extent=105, style='arc')
-        content = tk.Frame(preview_row, bg=SURFACE)
-        content.pack(side='left', fill='both', expand=True)
-        title = tk.Label(content, textvariable=self.preview_title_var, bg=SURFACE, fg=INK,
-                         justify='left', anchor='nw', font=('Helvetica', 15, 'bold'))
-        title.pack(anchor='w', fill='x', pady=(6, 10))
-        meta = tk.Label(content, textvariable=self.preview_meta_var, bg=SURFACE, fg=MUTED,
-                        justify='left', anchor='nw', font=('Helvetica', 11))
-        meta.pack(anchor='w', fill='x')
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(14)
+        splitter.addWidget(self._build_left())
+        splitter.addWidget(self._build_downloads())
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([700, 480])
+        outer.addWidget(splitter, 1)
 
-        def wrap_preview(event):
-            title.configure(wraplength=event.width)
-            meta.configure(wraplength=event.width)
+        self.statusBar().setSizeGripEnabled(False)
+        QShortcut(QKeySequence('Ctrl+L'), self, lambda: (self.url_edit.setFocus(), self.url_edit.selectAll()))
+        QShortcut(QKeySequence('Ctrl+Return'), self, self.download)
 
-        content.bind('<Configure>', wrap_preview)
+    def _build_url_bar(self):
+        self.url_bar = card('urlBar')
+        row = QHBoxLayout(self.url_bar)
+        row.setContentsMargins(14, 7, 7, 7)
+        row.setSpacing(8)
+        link_icon = label()
+        link_icon.setPixmap(theme.icon('mdi6.link-variant', theme.MUTED).pixmap(20, 20))
+        row.addWidget(link_icon)
+        self.url_edit = QLineEdit(objectName='urlEdit')
+        self.url_edit.setPlaceholderText('Paste a YouTube video, Short or playlist link…')
+        self.url_edit.setClearButtonEnabled(True)
+        self.url_edit.textChanged.connect(self._url_changed)
+        self.url_edit.returnPressed.connect(self.preview)
+        self.url_edit.installEventFilter(self)
+        row.addWidget(self.url_edit, 1)
+        row.addWidget(button('Paste', self.paste, icon_name='mdi6.content-paste',
+                             tooltip='Paste link from clipboard'))
+        self.preview_button = button('Preview', self.preview, 'primary', 'mdi6.magnify', '#ffffff')
+        self.preview_button.setMinimumWidth(110)
+        row.addWidget(self.preview_button)
+        return self.url_bar
 
-        fmt_card = card(parent, padx=13, pady=10)
-        fmt_card.pack(fill='both', expand=True, pady=(0, 12))
-        hdr = tk.Frame(fmt_card, bg=SURFACE)
-        hdr.pack(fill='x', pady=(0, 5))
-        text(hdr, 'Download quality', 13, True).pack(side='left')
-        self.quality_mode_var = tk.StringVar(value='Automatic')
-        tk.Label(hdr, textvariable=self.quality_mode_var, bg=SURFACE, fg=BLUE,
-                 font=('Helvetica', 11, 'bold')).pack(side='right')
-        columns = ('quality', 'container', 'fps', 'codec', 'size')
-        format_list = tk.Frame(fmt_card, bg=SURFACE)
-        format_list.pack(fill='both', expand=True)
-        self.formats_tree = ttk.Treeview(format_list, columns=columns, show='headings',
-                                         height=6, selectmode='browse', style='Modern.Treeview')
-        headings = {'quality': 'Resolution / type', 'container': 'File', 'fps': 'FPS',
-                    'codec': 'Codec', 'size': 'Stream size'}
-        widths = {'quality': 190, 'container': 75, 'fps': 55, 'codec': 170, 'size': 135}
-        for col in columns:
-            self.formats_tree.heading(col, text=headings[col])
-            self.formats_tree.column(col, width=widths[col], minwidth=45,
-                                     stretch=col in ('quality', 'codec'))
-        pack_scrollable(self.formats_tree)
-        self.formats_tree.bind('<<TreeviewSelect>>', self.choose_format)
-        self.formats_tree.insert('', 'end', iid='auto', values=('Automatic', '—', '—', '—', '—'))
-        self.formats_tree.selection_set('auto')
-        self.formats_tree.focus('auto')
-        self.auto_button = ui_button(hdr, 'Switch to Automatic', self.clear_format)
-        tk.Label(fmt_card, textvariable=self.format_help_var, bg=SURFACE, fg=MUTED,
-                 anchor='w', font=('Helvetica', 9), wraplength=950,
-                 justify='left').pack(fill='x', pady=(6, 0))
+    def _build_left(self):
+        column = QWidget()
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
 
-        settings = card(parent, padx=13, pady=11)
-        settings.pack(fill='x')
-        first = tk.Frame(settings, bg=SURFACE)
-        first.pack(fill='x')
-        first.columnconfigure(0, weight=1)
-        first.columnconfigure(1, weight=1)
-        for i, (label, variable, values) in enumerate([
-            ('Output format', self.format_var, FORMATS),
-            ('Maximum resolution (Automatic)', self.quality_var, list(QUALITIES))
-        ]):
-            cell = tk.Frame(first, bg=SURFACE)
-            cell.grid(row=0, column=i, sticky='ew', padx=(0, 12) if i == 0 else (12, 0))
-            text(cell, label, 10, True, MUTED).pack(anchor='w')
-            combo = ttk.Combobox(cell, textvariable=variable, values=values, state='readonly')
-            combo.pack(fill='x', pady=(5, 0))
-            if i == 0:
-                self.format_box = combo
-                combo.bind('<<ComboboxSelected>>', lambda _e: self.format_changed())
-            else:
-                self.quality_box = combo
-        folder = tk.Frame(settings, bg=SURFACE)
-        folder.pack(fill='x', pady=(11, 0))
-        ttk.Entry(folder, textvariable=self.folder_var, state='readonly').pack(side='left', fill='x', expand=True)
-        ui_button(folder, 'Choose folder', self.choose_folder).pack(side='left', padx=(8, 0))
-        ui_button(folder, 'Open', self.open_folder).pack(side='left', padx=(6, 0))
-        opts = tk.Frame(settings, bg=SURFACE)
-        opts.pack(fill='x', pady=(8, 0))
-        self.check_buttons = {}
-        options = [('Full playlist', self.playlist_var), ('Subtitles', self.subtitles_var),
-                   ('Embed subtitles', self.embed_var), ('Cover art', self.thumbnail_var),
-                   ('Metadata', self.metadata_var), ('Skip duplicates', self.archive_var)]
-        for i, (label, variable) in enumerate(options):
-            cb = ttk.Checkbutton(opts, text=label, variable=variable)
-            cb.grid(row=i // 3, column=i % 3, sticky='w', padx=(0, 23), pady=3)
-            self.check_buttons[label] = cb
-        actions = tk.Frame(settings, bg=SURFACE)
-        actions.pack(fill='x', pady=(9, 0))
-        ui_button(actions, 'Add to queue', self.add_to_queue).pack(side='left')
-        ui_button(actions, 'Download now', self.download_now, True).pack(side='left', padx=(9, 0))
+        scroll = QScrollArea()
+        self.left_scroll = scroll
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        body = QVBoxLayout(content)
+        body.setContentsMargins(0, 0, 6, 0)
+        body.setSpacing(12)
+        body.addWidget(self._build_preview_card())
+        body.addWidget(self._build_playlist_card())
+        body.addWidget(self._build_format_card())
+        body.addWidget(self._build_options_card())
+        body.addStretch()
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
 
-    def _queue_tab(self, parent):
-        wrap = card(parent, padx=14, pady=12)
-        wrap.pack(fill='both', expand=True)
-        head = tk.Frame(wrap, bg=SURFACE)
-        head.pack(fill='x', pady=(0, 10))
-        text(head, 'Download queue', 15, True).pack(side='left')
-        tk.Label(head, textvariable=self.queue_count, bg=SURFACE, fg=MUTED).pack(side='left', padx=(12, 0))
-        ui_button(head, 'Remove selected', self.remove_selected).pack(side='right')
-        queue_list = tk.Frame(wrap, bg=SURFACE)
-        queue_list.pack(fill='both', expand=True)
-        self.queue_tree = ttk.Treeview(queue_list, columns=('status', 'url', 'format'),
-                                       show='headings', height=8, selectmode='browse', style='Modern.Treeview')
-        for col, label, width in [('status', 'Status', 105), ('url', 'Video URL', 570), ('format', 'Format', 130)]:
-            self.queue_tree.heading(col, text=label)
-            self.queue_tree.column(col, width=width, stretch=(col == 'url'))
-        pack_scrollable(self.queue_tree)
-        buttons = tk.Frame(wrap, bg=SURFACE)
-        buttons.pack(fill='x', pady=(11, 4))
-        self.start_button = ui_button(buttons, 'Start queue', self.start_queue, True)
-        self.start_button.pack(side='left')
-        self.cancel_button = ui_button(buttons, 'Cancel current', self.cancel_current)
-        self.cancel_button.pack(side='left', padx=(7, 0))
-        self.cancel_button.configure(state='disabled')
-        text(wrap, 'Activity log', 12, True).pack(anchor='w', pady=(12, 5))
-        log_panel = tk.Frame(wrap, bg=SURFACE)
-        log_panel.pack(fill='both', expand=True)
-        self.log = tk.Text(log_panel, height=8, bg=FIELD, fg=INK, selectbackground=SELECTED, selectforeground=INK, relief='flat',
-                           font=('Menlo' if sys.platform == 'darwin' else 'Consolas', 10),
-                           wrap='word', state='disabled', padx=10, pady=7)
-        pack_scrollable(self.log)
-        ui_button(wrap, 'Clear log', self.clear_log).pack(anchor='e', pady=(6, 0))
+        action = card()
+        row = QHBoxLayout(action)
+        row.setContentsMargins(16, 12, 12, 12)
+        row.setSpacing(14)
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        self.summary_title = ElidedLabel('Nothing selected yet')
+        self.summary_title.setStyleSheet('font-weight: 700; font-size: 14px;')
+        self.summary_detail = ElidedLabel('', 'summary')
+        info.addWidget(self.summary_title)
+        info.addWidget(self.summary_detail)
+        row.addLayout(info, 1)
+        self.download_button = button('Download', self.download, 'primary', 'mdi6.tray-arrow-down',
+                                      '#ffffff', 'Download now  (⌘↩)')
+        self.download_button.setStyleSheet('padding: 11px 26px; font-size: 14px; border-radius: 11px;')
+        self.download_button.setIconSize(QSize(18, 18))
+        row.addWidget(self.download_button)
+        layout.addWidget(action)
+        return column
 
-    def _check_dependencies(self):
-        missing = missing_dependencies()
-        if missing:
-            self.write_log('Missing: ' + ', '.join(missing) + ' — on macOS run: brew install yt-dlp ffmpeg')
-        if Image is None:
-            self.write_log('Thumbnail preview requires Pillow: python3.13 -m pip install Pillow')
+    def _build_preview_card(self):
+        frame = card()
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(16, 16, 16, 16)
+        row.setSpacing(18)
+        self.thumb = Thumbnail(304, 10, 'mdi6.play-box-outline')
+        row.addWidget(self.thumb, 0, Qt.AlignTop)
+        text = QVBoxLayout()
+        text.setSpacing(6)
+        self.kind_label = label('', 'sectionTitle')
+        text.addWidget(self.kind_label)
+        self.video_title = label('Paste a link to get started', 'videoTitle', True)
+        self.video_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        text.addWidget(self.video_title)
+        self.video_meta = label('MacTube shows the title, available qualities and their sizes '
+                                'before you download anything.', 'muted', True)
+        text.addWidget(self.video_meta)
+        self.video_stats = label('', 'faint', True)
+        text.addWidget(self.video_stats)
+        text.addStretch()
+        self.playlist_toggle = QCheckBox('Download the whole playlist instead')
+        self.playlist_toggle.toggled.connect(self._playlist_toggled)
+        self.playlist_toggle.hide()
+        text.addWidget(self.playlist_toggle)
+        row.addLayout(text, 1)
+        return frame
 
-    def _preview_loading(self, loading):
-        self.preview_button.configure(
-            text='Loading preview…' if loading else 'Preview video',
-            state='disabled' if loading else 'normal')
-        if loading:
-            self.thumbnail_label.place_forget()
-            self.spinner.place(relx=0.5, rely=0.5, anchor='center')
-            self._spin_preview()
-        else:
-            if self.spinner_timer is not None:
-                self.root.after_cancel(self.spinner_timer)
-                self.spinner_timer = None
-            self.spinner.place_forget()
-            self.thumbnail_label.place(relwidth=1, relheight=1)
+    def _build_playlist_card(self):
+        self.playlist_card = card()
+        layout = QVBoxLayout(self.playlist_card)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        layout.addWidget(section('Playlist videos'))
+        self.playlist_picker = PlaylistPicker()
+        self.playlist_picker.changed.connect(self._update_summary)
+        layout.addWidget(self.playlist_picker)
+        self.playlist_card.hide()
+        return self.playlist_card
 
-    def _spin_preview(self, angle=0):
-        self.spinner.itemconfigure(self.spinner_arc, start=angle)
-        self.spinner_timer = self.root.after(30, self._spin_preview, (angle - 15) % 360)
+    def _build_format_card(self):
+        frame = card()
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(16, 14, 16, 16)
+        layout.setSpacing(12)
 
-    def invalidate_preview(self):
-        self.preview_generation += 1
-        self._preview_loading(False)
-        self.preview_url = None
-        self.available_formats = []
-        self.formats_tree.delete(*self.formats_tree.get_children()[1:])
-        self.clear_format()
-        self.preview_title_var.set('Your video preview will appear here')
-        self.preview_meta_var.set('Paste a URL and select Preview video')
-        self.thumbnail_label.configure(image='', text='▶  Video preview')
-        self.preview_photo = None
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.mode = Segmented([('video', 'Video', 'mdi6.movie-open-outline'),
+                               ('audio', 'Audio only', 'mdi6.music-note')])
+        self.mode.changed.connect(self._mode_changed)
+        top.addWidget(self.mode)
+        top.addStretch()
+        top.addWidget(label('Format', 'muted'))
+        self.format_box = QComboBox()
+        self.format_box.setMinimumWidth(150)
+        self.format_box.currentIndexChanged.connect(self._format_changed)
+        top.addWidget(self.format_box)
+        layout.addLayout(top)
 
-    def paste(self):
+        self.compat_box = QCheckBox('Play in QuickTime && Finder (prefer H.264 / AAC)')
+        self.compat_box.setToolTip('YouTube’s VP9/AV1 video and Opus audio don’t play in QuickTime.\n'
+                                   'When on, MacTube picks H.264/AAC whenever it exists at the chosen\n'
+                                   'resolution. Above 1080p YouTube usually only offers VP9/AV1.')
+        self.compat_box.toggled.connect(self._compat_changed)
+        layout.addWidget(self.compat_box)
+
+        quality_head = QHBoxLayout()
+        quality_head.addWidget(section('Quality'))
+        quality_head.addStretch()
+        self.streams_button = button('All streams…', self.show_streams, 'link')
+        self.streams_button.setToolTip('Pick an exact stream (codec, frame rate, bitrate)')
+        quality_head.addWidget(self.streams_button)
+        layout.addLayout(quality_head)
+
+        self.chips_widget = QWidget()
+        self.chips = QGridLayout(self.chips_widget)
+        self.chips.setContentsMargins(0, 0, 0, 0)
+        self.chips.setHorizontalSpacing(8)
+        self.chips.setVerticalSpacing(8)
+        layout.addWidget(self.chips_widget)
+        self.quality_note = label('', 'faint', True)
+        layout.addWidget(self.quality_note)
+        return frame
+
+    def _build_options_card(self):
+        frame = card()
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(16, 14, 16, 16)
+        layout.setSpacing(10)
+        layout.addWidget(section('Save to'))
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.folder_button = button('', self.choose_folder, icon_name='mdi6.folder-outline',
+                                    icon_color=theme.BLUE, tooltip='Choose download folder')
+        self.folder_button.setStyleSheet('text-align: left; padding-left: 12px; font-weight: 500;')
+        row.addWidget(self.folder_button, 1)
+        row.addWidget(button('Change…', self.choose_folder))
+        row.addWidget(tool('mdi6.open-in-new', 'Open folder in Finder', self.open_folder))
+        layout.addLayout(row)
+
+        divider = QFrame(objectName='divider')
+        layout.addSpacing(4)
+        layout.addWidget(divider)
+        layout.addSpacing(2)
+        layout.addWidget(section('Extras'))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(10)
+        self.subs_box = QCheckBox('Subtitles')
+        subs_row = QHBoxLayout()
+        subs_row.setSpacing(8)
+        subs_row.addWidget(self.subs_box)
+        self.lang_box = QComboBox()
+        self.lang_box.setEditable(True)
+        self.lang_box.addItems(SUB_LANGUAGES)
+        self.lang_box.setFixedWidth(96)
+        self.lang_box.setToolTip('Subtitle language code, e.g. en, hi, es, pt-BR')
+        subs_row.addWidget(self.lang_box)
+        subs_row.addStretch()
+        grid.addLayout(subs_row, 0, 0)
+        self.embed_box = QCheckBox('Embed subtitles in video')
+        grid.addWidget(self.embed_box, 0, 1)
+        self.thumb_box = QCheckBox('Cover art / thumbnail')
+        grid.addWidget(self.thumb_box, 1, 0)
+        self.meta_box = QCheckBox('Title, channel && date tags')
+        grid.addWidget(self.meta_box, 1, 1)
+        self.archive_box = QCheckBox('Skip videos I already downloaded')
+        self.archive_box.setToolTip('Remembers every downloaded video ID in ~/.mactube-pro/download-archive.txt')
+        grid.addWidget(self.archive_box, 2, 0, 1, 2)
+        layout.addLayout(grid)
+        for box in (self.subs_box, self.embed_box, self.thumb_box, self.meta_box, self.archive_box):
+            box.toggled.connect(self._options_changed)
+        self.lang_box.currentTextChanged.connect(self._options_changed)
+        return frame
+
+    def _build_downloads(self):
+        frame = card()
+        frame.setMinimumWidth(400)
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+        head = QHBoxLayout()
+        self.panel_tabs = Segmented([('downloads', 'Downloads', 'mdi6.tray-arrow-down'),
+                                     ('activity', 'Activity log', 'mdi6.text-box-outline')])
+        self.panel_tabs.set_value('downloads')
+        self.panel_tabs.changed.connect(lambda key: self.panel_stack.setCurrentIndex(key == 'activity'))
+        head.addWidget(self.panel_tabs)
+        head.addStretch()
+        self.count_label = label('0', 'countBadge')
+        head.addWidget(self.count_label)
+        self.pause_button = tool('mdi6.pause', 'Pause queue (running downloads finish)', self.toggle_pause,
+                                 theme.TEXT)
+        head.addWidget(self.pause_button)
+        head.addWidget(tool('mdi6.broom', 'Clear completed downloads', self.clear_finished))
+        layout.addLayout(head)
+
+        self.panel_stack = QStackedWidget()
+        downloads = QStackedWidget()
+        self.downloads_stack = downloads
+        downloads.addWidget(EmptyState('mdi6.tray-arrow-down', 'No downloads yet',
+                                       'Preview a link and press Download. Several downloads run in parallel.'))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        holder = QWidget()
+        self.job_list = QVBoxLayout(holder)
+        self.job_list.setContentsMargins(0, 0, 4, 0)
+        self.job_list.setSpacing(8)
+        self.job_list.addStretch()
+        scroll.setWidget(holder)
+        downloads.addWidget(scroll)
+        self.panel_stack.addWidget(downloads)
+
+        log_page = QWidget()
+        log_layout = QVBoxLayout(log_page)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(3000)
+        log_layout.addWidget(self.log, 1)
+        log_buttons = QHBoxLayout()
+        log_buttons.addStretch()
+        log_buttons.addWidget(button('Copy', lambda: QGuiApplication.clipboard().setText(self.log.toPlainText()),
+                                     'flat', 'mdi6.content-copy', theme.MUTED))
+        log_buttons.addWidget(button('Clear', self.log.clear, 'flat', 'mdi6.delete-outline', theme.MUTED))
+        log_layout.addLayout(log_buttons)
+        self.panel_stack.addWidget(log_page)
+        layout.addWidget(self.panel_stack, 1)
+
+        foot = QHBoxLayout()
+        foot.addWidget(label('Parallel downloads', 'faint'))
+        self.concurrency_box = QComboBox()
+        self.concurrency_box.addItems(['1', '2', '3', '4'])
+        self.concurrency_box.setFixedWidth(70)
+        self.concurrency_box.currentIndexChanged.connect(lambda i: self._concurrency_changed(i + 1))
+        foot.addWidget(self.concurrency_box)
+        foot.addStretch()
+        self.queue_summary = label('', 'faint')
+        foot.addWidget(self.queue_summary)
+        layout.addLayout(foot)
+        return frame
+
+    # ------------------------------------------------------------------ settings
+
+    def _load_settings_into_ui(self):
+        s = self.settings
+        widgets = (self.subs_box, self.embed_box, self.thumb_box, self.meta_box, self.archive_box,
+                   self.lang_box, self.compat_box, self.concurrency_box)
+        for w in widgets:
+            w.blockSignals(True)
+        self.subs_box.setChecked(s['subtitles'])
+        self.embed_box.setChecked(s['embed_subtitles'])
+        self.thumb_box.setChecked(s['thumbnail'])
+        self.meta_box.setChecked(s['metadata'])
+        self.archive_box.setChecked(s['archive'])
+        self.lang_box.setCurrentText(s['language'])
+        self.compat_box.setChecked(s['compatible'])
+        self.concurrency_box.setCurrentIndex(s['concurrency'] - 1)
+        for w in widgets:
+            w.blockSignals(False)
+        self._set_folder_label()
+        self.mode.set_value(s['mode'])
+        self._fill_formats()
+        self._refresh_quality()
+
+    def _collect_settings(self):
+        s = self.settings
+        s['subtitles'] = self.subs_box.isChecked()
+        s['embed_subtitles'] = self.embed_box.isChecked()
+        if self.thumb_box.isEnabled():  # disabled = audio mode, where art is forced on
+            s['thumbnail'] = self.thumb_box.isChecked()
+        s['metadata'] = self.meta_box.isChecked()
+        s['archive'] = self.archive_box.isChecked()
+        s['language'] = self.lang_box.currentText().strip() or 'en'
+        s['compatible'] = self.compat_box.isChecked()
+        s['concurrency'] = self.concurrency_box.currentIndex() + 1
+
+    def _save_settings(self):
+        self._collect_settings()
         try:
-            self.url_var.set(self.root.clipboard_get().strip())
-        except tk.TclError:
-            messagebox.showinfo('Clipboard', 'Clipboard does not contain text.')
-
-    def preview(self):
-        if self.spinner_timer is not None:
-            return
-        url = self.url_var.get().strip()
-        if not valid_url(url):
-            messagebox.showerror('Invalid URL', 'Enter a valid YouTube video or playlist URL.')
-            return
-        if 'yt-dlp' in missing_dependencies():
-            messagebox.showerror('Missing dependency', 'Install yt-dlp: brew install yt-dlp')
-            return
-        self.invalidate_preview()
-        generation = self.preview_generation
-        self.preview_title_var.set('Loading video information…')
-        self.preview_meta_var.set('Looking up available streams on YouTube.')
-        self.format_help_var.set('Looking up specific streams. Automatic is available now.')
-        self._preview_loading(True)
-        threading.Thread(target=self._preview_worker, args=(url, self.playlist_var.get(), generation),
-                         daemon=True).start()
-
-    def _preview_worker(self, url, playlist, generation):
-        try:
-            info = inspect_video(url, playlist)
-            rows = [] if playlist or info.get('_type') in ('playlist', 'multi_video') else describe_formats(info)
-            self.emit('preview_info', generation, url, info, rows)
-            thumb = thumbnail_url(info)
-            if thumb and Image is not None:
-                try:
-                    self.emit('thumbnail', generation, load_thumbnail(thumb))
-                except Exception as exc:
-                    self.emit('log', 'Thumbnail unavailable: ' + str(exc))
-        except Exception as exc:
-            self.emit('preview_error', generation, str(exc))
-
-    def _apply_preview(self, generation, url, info, rows):
-        if generation != self.preview_generation:
-            return
-        self._preview_loading(False)
-        self.preview_url = url
-        title = info.get('title') or 'Untitled video'
-        self.preview_title_var.set(title)
-        channel = info.get('channel') or info.get('uploader') or 'Unknown channel'
-        duration = info.get('duration')
-        duration_text = (f' · {int(duration)//3600:02}:{int(duration)%3600//60:02}:{int(duration)%60:02}'
-                         if isinstance(duration, (float, int)) else '')
-        count = info.get('playlist_count') or info.get('n_entries')
-        self.preview_meta_var.set(f'{channel}{duration_text}' + (f' · {count} videos' if count else ''))
-        self.available_formats = rows
-        for i, item in enumerate(rows):
-            amount = human_bytes(item['size'])
-            if item['size'] is not None and not item['exact']:
-                amount = '~' + amount
-            self.formats_tree.insert('', 'end', iid=str(i), values=(
-                item['label'] + (' · audio' if item['kind'] == 'audio' else ''),
-                item['ext'], item['fps'], item['codec'], amount))
-        self.format_help_var.set(PREVIEWED_FORMATS_HELP if rows else
-                                 'Only Automatic is available for this preview.')
-
-    def choose_format(self, _event=None):
-        chosen = self.formats_tree.selection()
-        if not chosen or chosen[0] == 'auto':
-            self.selected_format = None
-            self._update_quality_controls()
-            if self.available_formats:
-                self.format_help_var.set(PREVIEWED_FORMATS_HELP)
-            return
-
-        fmt = self.available_formats[int(chosen[0])]
-        self.selected_format = fmt
-        audio = self.format_var.get() in AUDIO_FORMATS
-        output_changed = (fmt['kind'] == 'audio') != audio
-        if output_changed:
-            self.format_var.set('Original audio' if fmt['kind'] == 'audio' else 'MP4')
-        self._update_quality_controls()
-        size = human_bytes(fmt['size'])
-        if fmt['size'] is not None and not fmt['exact']:
-            size = '~' + size
-        details = f'{fmt["label"]} · {fmt["ext"]} · Stream size: {size}.'
-        if output_changed:
-            details += f' Output format switched to {self.format_var.get()}.'
-        self.format_help_var.set(details)
-
-    def clear_format(self):
-        self.selected_format = None
-        self.formats_tree.selection_set('auto')
-        self.formats_tree.focus('auto')
-        self.formats_tree.see('auto')
-        self._update_quality_controls()
-        self.format_help_var.set(PREVIEWED_FORMATS_HELP if self.available_formats else
-                                 'Preview a video to see specific streams and available sizes.')
-
-    def _update_quality_controls(self):
-        audio = self.format_var.get() in AUDIO_FORMATS
-        selected = self.selected_format
-        self.quality_mode_var.set(f'Specific stream · {selected["label"]}' if selected else 'Automatic')
-        if selected:
-            self.auto_button.pack(side='right', padx=(0, 10))
-        else:
-            self.auto_button.pack_forget()
-        self.quality_box.configure(state='disabled' if selected or audio else 'readonly')
-        self.check_buttons['Embed subtitles'].configure(state='disabled' if audio else 'normal')
-
-    def format_changed(self):
-        audio = self.format_var.get() in AUDIO_FORMATS
-        if self.selected_format and ((self.selected_format['kind'] == 'audio') != audio):
-            self.clear_format()
-            self.format_help_var.set('Switched to Automatic for the new output format. '
-                                     'Choose a compatible stream to use a specific download.')
-        else:
-            self._update_quality_controls()
-
-    def options(self):
-        data = {'folder': self.folder_var.get(), 'quality': self.quality_var.get(),
-                'format': self.format_var.get(), 'playlist': self.playlist_var.get(),
-                'subtitles': self.subtitles_var.get(), 'embed_subtitles': self.embed_var.get(),
-                'thumbnail': self.thumbnail_var.get(), 'metadata': self.metadata_var.get(),
-                'archive': self.archive_var.get(), 'language': self.language_var.get()}
-        if self.selected_format and self.preview_url == self.url_var.get().strip() and not data['playlist']:
-            data['selected_format'] = self.selected_format.copy()
-        return data
-
-    def persist(self):
-        try:
-            save_settings({key: value for key, value in self.options().items() if key != 'selected_format'})
+            save_settings(self.settings)
         except OSError as exc:
             self.write_log(f'Settings not saved: {exc}')
 
-    def choose_folder(self):
-        folder = filedialog.askdirectory(initialdir=self.folder_var.get())
-        if folder:
-            self.folder_var.set(folder)
-            self.persist()
+    def _options_changed(self, *_):
+        self.lang_box.setEnabled(self.subs_box.isChecked())
+        self.embed_box.setEnabled(self.subs_box.isChecked() and self.settings['mode'] == 'video')
+        self.save_timer.start()
+        self._update_summary()
 
-    def open_folder(self):
-        target = Path(self.folder_var.get()).expanduser()
-        target.mkdir(parents=True, exist_ok=True)
-        if sys.platform == 'darwin':
-            subprocess.Popen(['open', str(target)])
-        elif sys.platform == 'win32':
-            os.startfile(str(target))
+    def _set_folder_label(self):
+        folder = self.settings['folder']
+        home = str(Path.home())
+        shown = '~' + folder[len(home):] if folder.startswith(home) else folder
+        self.folder_button.setText(shown)
+        self.folder_button.setToolTip(folder)
+
+    # ------------------------------------------------------------------ mode / format / quality
+
+    def _mode_changed(self, mode: str):
+        if mode == self.settings['mode']:
+            return
+        self.settings['mode'] = mode
+        if self.custom and self.custom['kind'] != mode:
+            self.custom = None
+        self._fill_formats()
+        self._refresh_quality()
+        self._options_changed()
+
+    def _fill_formats(self):
+        audio = self.settings['mode'] == 'audio'
+        names = AUDIO_FORMATS if audio else VIDEO_FORMATS
+        labels = {'MP3': 'MP3', 'M4A': 'M4A (AAC)', 'Original': 'Original (no re-encode)',
+                  'MP4': 'MP4', 'MKV': 'MKV', 'WEBM': 'WebM'}
+        current = self.settings['audio_format' if audio else 'video_format']
+        self.format_box.blockSignals(True)
+        self.format_box.clear()
+        for name in names:
+            self.format_box.addItem(labels[name], name)
+        self.format_box.setCurrentIndex(max(0, names.index(current) if current in names else 0))
+        self.format_box.blockSignals(False)
+        self._sync_controls()
+
+    def _format_changed(self, *_):
+        key = 'audio_format' if self.settings['mode'] == 'audio' else 'video_format'
+        self.settings[key] = self.format_box.currentData()
+        self._sync_controls()
+        self._refresh_quality()
+        self._options_changed()
+
+    def _compat_changed(self, *_):
+        self.settings['compatible'] = self.compat_box.isChecked()
+        self._refresh_quality()
+        self._options_changed()
+
+    def _concurrency_changed(self, value: int):
+        self.settings['concurrency'] = value
+        self.save_timer.start()
+        self.pump()
+
+    def _sync_controls(self):
+        video = self.settings['mode'] == 'video'
+        self.compat_box.setVisible(video and self.settings['video_format'] == 'MP4')
+        self.embed_box.setEnabled(video and self.subs_box.isChecked())
+        self.lang_box.setEnabled(self.subs_box.isChecked())
+        # Music always gets square cover art (see downloader.build_command); show it as locked on
+        # without touching the saved video preference.
+        self.thumb_box.blockSignals(True)
+        self.thumb_box.setChecked(True if not video else self.settings['thumbnail'])
+        self.thumb_box.setEnabled(video)
+        self.thumb_box.setText('Cover art / thumbnail' if video else 'Album art (always added to music)')
+        self.thumb_box.blockSignals(False)
+
+    def _compatible_active(self) -> bool:
+        return self.settings['video_format'] == 'MP4' and self.settings['compatible']
+
+    def _refresh_quality(self):
+        """Rebuild the quality chips for the current mode and preview."""
+        while self.chips.count():
+            widget = self.chips.takeAt(0).widget()
+            if widget:
+                widget.deleteLater()
+        self.chip_values = {}
+        self.chip_short = {}   # class -> short side of the stream yt-dlp will pick for it
+        video = self.settings['mode'] == 'video'
+        info = self.info if self.info and not self.preview_playlist else None
+        chips: list[tuple[Chip, object]] = []
+
+        if video:
+            if info:
+                choices = quality_choices(info, self._compatible_active())
+                self.chip_short = {c['height']: c['short'] for c in choices}
+                if choices:
+                    top = choices[0]
+                    chips.append((Chip('Best', f'{top["label"]} · {size_text(top["size"], top["exact"])}'), None))
+                for c in choices:
+                    chips.append((Chip(c['label'], size_text(c['size'], c['exact']), c['badge']), c['height']))
+                if not choices:
+                    chips.append((Chip('Best', 'Highest available'), None))
+            else:
+                chips.append((Chip('Best', 'Highest available'), None))
+                for h in HEIGHTS:
+                    badge = '4K' if h == 2160 else '2K' if h == 1440 else 'HD' if h >= 720 else ''
+                    chips.append((Chip(f'{h}p', 'Up to ' + f'{h}p', badge), h))
         else:
-            subprocess.Popen(['xdg-open', str(target)])
+            audio = best_audio(info, True) if info else None
+            if audio:
+                abr = round(audio.get('abr') or audio.get('tbr') or 0)
+                codec = str(audio.get('acodec') or '').split('.')[0].replace('mp4a', 'AAC').replace('opus', 'Opus')
+                size, exact = (audio.get('filesize') or audio.get('filesize_approx')), bool(audio.get('filesize'))
+                sub = f'{abr} kbps {codec} · {size_text(size, exact)}' if abr else size_text(size, exact)
+                chips.append((Chip('Best audio', sub), None))
+            else:
+                chips.append((Chip('Best audio', 'Highest bitrate available'), None))
+        if self.custom and self.custom['kind'] == self.settings['mode']:
+            chips.append((Chip('Custom', f'{self.custom["label"]} {self.custom["codec"]} · '
+                                         f'{size_text(self.custom["size"], self.custom["exact"])}'), 'custom'))
 
-    def add_to_queue(self):
-        url = self.url_var.get().strip()
+        columns = 4
+        for i, (chip, value) in enumerate(chips):
+            chip.clicked.connect(lambda _=False, v=value: self._chip_clicked(v))
+            self.chips.addWidget(chip, i // columns, i % columns)
+            self.chip_values[chip] = value
+        for col in range(columns):
+            self.chips.setColumnStretch(col, 1)
+        self._check_chip()
+
+        notes = []
+        if video and not info:
+            notes.append('Preview a video to see exactly which qualities exist and how big each file is.')
+        elif info and video:
+            notes.append('Sizes include video + audio. ~ means YouTube only gave an estimate.')
+        if not video and self.settings['audio_format'] == 'MP3':
+            notes.append('MP3 is re-encoded at the highest quality, so the final size can differ.')
+        if video and info and self._compatible_active() and \
+                max((v for v in self.chip_values.values() if isinstance(v, int)), default=0) > 1080:
+            notes.append('Above 1080p YouTube only offers VP9/AV1, which QuickTime may not play — use IINA or VLC.')
+        self.quality_note.setText('  '.join(notes))
+        self.streams_button.setVisible(bool(info))
+        self._update_summary()
+
+    def _target_value(self):
+        """Which chip should be checked given saved settings."""
+        if self.custom and self.custom['kind'] == self.settings['mode']:
+            return 'custom'
+        if self.settings['mode'] == 'audio':
+            return None
+        cap = self.settings['max_height']
+        if cap is None:
+            return None
+        heights = sorted((v for v in self.chip_values.values() if isinstance(v, int)), reverse=True)
+        for h in heights:   # the option whose stream `-S res:<cap>` would actually download
+            if self.chip_short.get(h, h) <= cap:
+                return h
+        return heights[-1] if heights else None
+
+    def _check_chip(self):
+        target = self._target_value()
+        for chip, value in self.chip_values.items():
+            chip.setChecked(value == target)
+
+    def _chip_clicked(self, value):
+        if value != 'custom':
+            self.custom = None
+            if self.settings['mode'] == 'video':
+                self.settings['max_height'] = value
+            had_custom = any(v == 'custom' for v in self.chip_values.values())
+            if had_custom:
+                self._refresh_quality()
+                self.save_timer.start()
+                return
+        self._check_chip()
+        self.save_timer.start()
+        self._update_summary()
+
+    def show_streams(self):
+        if not self.info:
+            return
+        rows = describe_formats(self.info, self._compatible_active())
+        if not rows:
+            QMessageBox.information(self, 'No streams', 'yt-dlp did not report individual streams for this link.')
+            return
+        dialog = StreamsDialog(rows, self)
+        if dialog.exec() and dialog.choice:
+            self.custom = dialog.choice
+            if self.custom['kind'] != self.settings['mode']:
+                self.settings['mode'] = self.custom['kind']
+                self.mode.set_value(self.custom['kind'])
+                self._fill_formats()
+            self._refresh_quality()
+
+    def _selected_size(self) -> tuple[int | None, bool, str]:
+        """(size, exact, quality label) for the current selection, if a preview is loaded."""
+        if self.custom and self.custom['kind'] == self.settings['mode']:
+            return self.custom['size'], self.custom['exact'], f'{self.custom["label"]} ({self.custom["codec"]})'
+        info = self.info if self.info and not self.preview_playlist else None
+        if self.settings['mode'] == 'audio':
+            audio = best_audio(info, True) if info else None
+            if audio:
+                return (audio.get('filesize') or audio.get('filesize_approx')), bool(audio.get('filesize')), 'Best audio'
+            return None, False, 'Best audio'
+        target = self._target_value()
+        if info:
+            choices = quality_choices(info, self._compatible_active())
+            for c in choices:
+                if target is None or c['height'] == target:
+                    return c['size'], c['exact'], ('Best · ' if target is None else '') + c['label']
+        return None, False, 'Best quality' if target is None else f'Up to {target}p'
+
+    def _update_summary(self, *_):
+        url = self.url_edit.text().strip()
+        mode = self.settings['mode']
+        fmt = self.settings['audio_format' if mode == 'audio' else 'video_format']
+        size, exact, quality = self._selected_size()
+        playlist = self._playlist_mode()
+        if playlist:
+            count = len(self.playlist_picker.selected()) if self.info else 0
+            what = f'{count} video{"s" if count != 1 else ""}' if self.info else 'Playlist'
+            title = f'{what}  ·  {quality}  ·  {fmt}'
+        else:
+            title = f'{quality}  ·  {fmt}'
+            if size and not (mode == 'audio' and fmt == 'MP3'):
+                title += f'  ·  {size_text(size, exact)}'
+        if mode == 'video' and fmt == 'MP4' and self.settings['compatible'] and not self.custom:
+            title += '  ·  QuickTime-friendly'
+        folder = Path(self.settings['folder']).name or self.settings['folder']
+        extras = [name for box, name in ((self.subs_box, 'subtitles'), (self.thumb_box, 'cover art'),
+                                         (self.meta_box, 'tags')) if box.isChecked()]
+        self.summary_title.setText(title)
+        self.summary_detail.setText(f'Saves to {folder}' + (f'  ·  with {", ".join(extras)}' if extras else ''))
+        ok = valid_url(url) and not missing_dependencies_cached() and \
+            not (playlist and self.info and not self.playlist_picker.selected())
+        self.download_button.setEnabled(ok)
+
+    # ------------------------------------------------------------------ preview
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.url_edit and event.type() in (QEvent.FocusIn, QEvent.FocusOut):
+            self.url_bar.setProperty('focused', event.type() == QEvent.FocusIn)
+            self.url_bar.style().unpolish(self.url_bar)
+            self.url_bar.style().polish(self.url_bar)
+        return super().eventFilter(obj, event)
+
+    def _url_changed(self, text: str):
+        url = text.strip()
+        if url != self.preview_url:
+            self._reset_preview()
+        self._update_summary()
+        if valid_url(url) and url != self.preview_url:
+            self.url_timer.start()
+
+    def _auto_preview(self):
+        url = self.url_edit.text().strip()
+        if valid_url(url) and url != self.preview_url:
+            self.preview()
+
+    def paste(self):
+        text = QGuiApplication.clipboard().text().strip()
+        if not text:
+            self.statusBar().showMessage('The clipboard doesn’t contain a link.', 4000)
+            return
+        self.url_edit.setText(text)
+        if valid_url(text):
+            self.preview()
+
+    def _app_state_changed(self, state):
+        """When MacTube comes to the front with an empty URL field, offer the clipboard's YouTube link."""
+        if state != Qt.ApplicationActive or self.url_edit.text().strip():
+            return
+        text = QGuiApplication.clipboard().text().strip()
+        if valid_url(text) and text != getattr(self, '_last_clip', None):
+            self._last_clip = text
+            self.url_edit.setText(text)
+            self.statusBar().showMessage('Link pasted from clipboard', 4000)
+
+    def _playlist_mode(self) -> bool:
+        kind = playlist_kind(self.url_edit.text())
+        return kind == 'playlist' or (kind == 'both' and self.playlist_toggle.isChecked())
+
+    def _playlist_toggled(self, _checked):
+        self.preview_url = None
+        self.preview(keep_toggle=True)
+
+    def _reset_preview(self, keep_toggle: bool = False):
+        self.preview_gen += 1
+        self.preview_url = None
+        self.info = self.quick = None
+        self.custom = None
+        self.preview_thumb = None
+        self.thumb.set_loading(False)
+        self.thumb.clear_image()
+        self.kind_label.setText('')
+        self.video_title.setText('Paste a link to get started')
+        self.video_meta.setText('MacTube shows the title, available qualities and their sizes '
+                                'before you download anything.')
+        self.video_stats.setText('')
+        self.playlist_card.hide()
+        if not keep_toggle:
+            self.playlist_toggle.blockSignals(True)
+            self.playlist_toggle.setChecked(False)
+            self.playlist_toggle.blockSignals(False)
+        self.playlist_toggle.setVisible(playlist_kind(self.url_edit.text()) == 'both')
+        self.preview_button.setEnabled(True)
+        self.preview_button.setText('Preview')
+        self._refresh_quality()
+
+    def preview(self, keep_toggle: bool = False):
+        url = self.url_edit.text().strip()
         if not valid_url(url):
-            messagebox.showerror('Invalid URL', 'Enter a valid YouTube URL.')
-            return False
-        opts = self.options()
-        if opts.get('selected_format'):
-            selected = opts['selected_format']
-            audio = opts['format'] in AUDIO_FORMATS
-            if (selected['kind'] == 'audio') != audio:
-                messagebox.showerror('Format mismatch', 'Choose a matching audio/video output type or use automatic quality.')
-                return False
-        self.jobs.append({'url': url, 'options': opts, 'status': 'Waiting'})
-        self.refresh_jobs()
-        self.write_log('Added: ' + url)
-        self.persist()
-        return True
-
-    def download_now(self):
-        if self.add_to_queue():
-            self.tabs.select(1)
-            self.start_queue()
-
-    def refresh_jobs(self):
-        current = self.queue_tree.selection()
-        position = self.queue_tree.yview()[0]
-        self.queue_tree.delete(*self.queue_tree.get_children())
-        for i, job in enumerate(self.jobs):
-            selected = job['options'].get('selected_format')
-            fmt = selected['label'] if selected else job['options']['format']
-            self.queue_tree.insert('', 'end', iid=str(i), values=(job['status'], job['url'], fmt))
-        if current and current[0] in self.queue_tree.get_children():
-            self.queue_tree.selection_set(current[0])
-        self.queue_tree.yview_moveto(position)
-        self.queue_count.set(f'{len(self.jobs)} items')
-
-    def remove_selected(self):
-        indexes = self.queue_tree.selection()
-        if not indexes:
+            if url:
+                self.statusBar().showMessage('That doesn’t look like a YouTube link.', 5000)
             return
-        i = int(indexes[0])
-        if self.jobs[i]['status'] == 'Downloading':
-            messagebox.showinfo('Active download', 'Cancel the active download first.')
+        if 'yt-dlp' in missing_dependencies_cached(refresh=True):
+            QMessageBox.critical(self, 'yt-dlp missing', 'Install yt-dlp first:\n\nbrew install yt-dlp ffmpeg')
             return
-        self.jobs.pop(i)
-        self.refresh_jobs()
+        self.url_timer.stop()
+        self._reset_preview(keep_toggle=keep_toggle)
+        self.preview_url = url
+        self.preview_playlist = self._playlist_mode()
+        gen = self.preview_gen
+        self.thumb.set_loading(True)
+        self.kind_label.setText('Playlist' if self.preview_playlist else 'Loading')
+        self.video_title.setText('Loading…')
+        self.video_meta.setText('Looking up the playlist…' if self.preview_playlist
+                                else 'Fetching available qualities and sizes from YouTube…')
+        self.preview_button.setEnabled(False)
+        self.preview_button.setText('Loading…')
+        self.left_scroll.verticalScrollBar().setValue(0)
+        threading.Thread(target=self._preview_worker, args=(gen, url, self.preview_playlist),
+                         daemon=True).start()
 
-    def start_queue(self):
-        if self.active:
+    def _preview_worker(self, gen: int, url: str, playlist: bool):
+        emit = self.emit
+        quick = quick_info(url)
+        if quick:
+            emit('quick', gen, quick)
+            thumb = quick.get('thumbnail_url')
+            if isinstance(thumb, str) and thumb.startswith('https://'):
+                self._fetch_image(thumb, gen)
+        try:
+            info = inspect_video(url, playlist)
+        except Exception as exc:  # noqa: BLE001
+            emit('preview_error', gen, str(exc))
             return
-        missing = missing_dependencies()
+        emit('info', gen, info)
+        best = thumbnail_url(info)
+        if best and (not quick or best != quick.get('thumbnail_url')):
+            self._fetch_image(best, gen)
+
+    def _fetch_image(self, url: str, gen: int | None = None):
+        try:
+            data = load_image(url)
+        except Exception as exc:  # noqa: BLE001
+            self.emit('log', None, f'Thumbnail unavailable: {exc}')
+            return
+        self.emit('image', gen, url, data)
+
+    def _apply_quick(self, quick: dict):
+        if self.info:
+            return
+        self.video_title.setText(quick.get('title') or 'Loading…')
+        self.video_meta.setText(quick.get('author_name') or '')
+        self.video_stats.setText('Fetching available qualities and sizes…')
+
+    def _apply_info(self, info: dict):
+        self.info = info
+        self.thumb.set_loading(False)
+        self.preview_button.setEnabled(True)
+        self.preview_button.setText('Preview')
+        is_playlist = self.preview_playlist or info.get('_type') in ('playlist', 'multi_video')
+        self.preview_playlist = is_playlist
+        title = info.get('title') or 'Untitled'
+        channel = info.get('channel') or info.get('uploader') or ''
+        self.video_title.setText(title)
+        if is_playlist:
+            entries = playlist_entries(info)
+            count = info.get('playlist_count') or len(entries)
+            self.kind_label.setText('Playlist')
+            self.video_meta.setText(' · '.join(x for x in (channel, f'{count} videos') if x))
+            total = sum(e['duration'] or 0 for e in entries)
+            self.video_stats.setText(f'Total length {human_duration(total)}' if total else '')
+            self.playlist_picker.set_entries(entries)
+            self.playlist_card.show()
+        else:
+            self.kind_label.setText('Short' if '/shorts/' in (self.preview_url or '') else 'Video')
+            self.video_meta.setText(channel)
+            stats = []
+            if info.get('view_count') is not None:
+                stats.append(f'{human_count(info["view_count"])} views')
+            date = info.get('upload_date')
+            if isinstance(date, str) and len(date) == 8:
+                try:
+                    stats.append(datetime.strptime(date, '%Y%m%d').strftime('%b %-d, %Y'))
+                except ValueError:
+                    pass
+            if info.get('live_status') == 'is_live':
+                stats.append('LIVE')
+            self.video_stats.setText('  ·  '.join(stats))
+            self.thumb.set_badge(human_duration(info.get('duration')))
+        if self.preview_thumb in self.images:
+            self.thumb.set_image(self.images[self.preview_thumb])
+        self._refresh_quality()
+
+    def _apply_preview_error(self, message: str):
+        self.thumb.set_loading(False)
+        self.preview_button.setEnabled(True)
+        self.preview_button.setText('Retry')
+        self.kind_label.setText('Preview failed')
+        if not self.quick:
+            self.video_title.setText('Couldn’t load this link')
+        self.video_meta.setText(message.replace('ERROR: ', '')[:300])
+        self.video_stats.setText('You can still download with the quality chosen below.')
+        self.write_log('Preview failed: ' + message)
+
+    # ------------------------------------------------------------------ queue
+
+    def options_snapshot(self) -> dict:
+        self._collect_settings()
+        s = self.settings
+        playlist = self._playlist_mode()
+        options = {k: s[k] for k in ('folder', 'mode', 'video_format', 'audio_format', 'max_height',
+                                     'compatible', 'subtitles', 'embed_subtitles', 'language',
+                                     'thumbnail', 'metadata', 'archive')}
+        options['playlist'] = playlist
+        if self.custom and self.custom['kind'] == s['mode']:
+            options['max_height'] = None
+        if playlist and self.info and self.preview_playlist:
+            chosen = self.playlist_picker.selected()
+            if len(chosen) < self.playlist_picker.list.count():
+                options['playlist_items'] = chosen
+        url = self.url_edit.text().strip()
+        if self.custom and self.preview_url == url and not playlist and self.custom['kind'] == s['mode']:
+            options['selected_format'] = dict(self.custom)
+        return options
+
+    def download(self):
+        url = self.url_edit.text().strip()
+        if not valid_url(url) or not self.download_button.isEnabled():
+            return
+        missing = missing_dependencies_cached(refresh=True)
         if missing:
-            messagebox.showerror('Missing dependencies', 'Install: brew install yt-dlp ffmpeg\nMissing: ' + ', '.join(missing))
+            QMessageBox.critical(self, 'Missing tools', 'Install them with Homebrew:\n\nbrew install yt-dlp ffmpeg'
+                                 f'\n\nMissing: {", ".join(missing)}')
             return
-        if not any(j['status'] in ('Waiting', 'Failed', 'Cancelled') for j in self.jobs):
-            messagebox.showinfo('Empty queue', 'Add a video to your download queue first.')
+        options = self.options_snapshot()
+        for job in self.jobs:
+            if job['url'] == url and job['status'] in ('waiting', 'downloading') and job['options'] == options:
+                self.statusBar().showMessage('That download is already in the list.', 4000)
+                return
+        same_preview = self.preview_url == url and self.info is not None
+        title = (self.info or {}).get('title') if same_preview else None
+        if not title and self.quick and self.preview_url == url:
+            title = self.quick.get('title')
+        size, exact, quality = self._selected_size()
+        fmt = options['audio_format' if options['mode'] == 'audio' else 'video_format']
+        if options['playlist']:
+            n = len(options.get('playlist_items') or []) or (self.playlist_picker.list.count() if same_preview else 0)
+            summary = f'Playlist{f" · {n} videos" if n else ""} · {quality} · {fmt}'
+        else:
+            summary = f'{quality} · {fmt}' + (f' · {size_text(size, exact)}' if size and same_preview else '')
+        job = {'id': uuid.uuid4().hex[:12], 'url': url, 'title': title or url, 'thumb': self.preview_thumb,
+               'options': options, 'sizes': format_sizes(self.info) if same_preview and not options['playlist'] else {},
+               'status': 'waiting', 'percent': 0.0, 'detail': '', 'paths': [], 'summary': summary,
+               'added': time.time()}
+        self.jobs.append(job)
+        self._add_card(job)
+        self.save_jobs()
+        self.panel_tabs.set_value('downloads')
+        self.panel_stack.setCurrentIndex(0)
+        if self.paused:
+            self.statusBar().showMessage('Added — the queue is paused. Press ▶ to resume.', 5000)
+        self.pump()
+
+    def _restore_jobs(self):
+        jobs = load_queue()
+        interrupted = 0
+        for job in jobs:
+            job.setdefault('id', uuid.uuid4().hex[:12])
+            job.setdefault('options', {})
+            job.setdefault('paths', [])
+            job.setdefault('percent', 0.0)
+            if job.get('status') not in ('waiting', 'downloading', 'done', 'failed', 'cancelled'):
+                job['status'] = 'waiting'
+            if job['status'] in ('downloading', 'waiting'):
+                job['status'] = 'waiting'
+                job['detail'] = 'Interrupted — will resume where it stopped'
+                interrupted += 1
+            self.jobs.append(job)
+            self._add_card(job)
+        if interrupted:
+            self.paused = True
+            self.statusBar().showMessage(f'{interrupted} unfinished download(s) restored. Press ▶ to resume.')
+        self._update_queue_ui()
+
+    def _add_card(self, job: dict):
+        widget = JobCard(job)
+        widget.action.connect(self.job_action)
+        self.cards[job['id']] = widget
+        self.job_list.insertWidget(0, widget)
+        thumb = job.get('thumb')
+        if thumb:
+            if thumb in self.images:
+                widget.thumb.set_image(self.images[thumb])
+            else:
+                threading.Thread(target=self._fetch_image, args=(thumb,), daemon=True).start()
+        self._update_queue_ui()
+
+    def _update_card(self, job: dict):
+        widget = self.cards.get(job['id'])
+        if widget:
+            widget.update_job(job)
+
+    def _update_queue_ui(self):
+        counts = {s: sum(1 for j in self.jobs if j['status'] == s)
+                  for s in ('waiting', 'downloading', 'done', 'failed')}
+        self.count_label.setText(str(len(self.jobs)))
+        self.downloads_stack.setCurrentIndex(1 if self.jobs else 0)
+        parts = []
+        if counts['downloading']:
+            parts.append(f'{counts["downloading"]} active')
+        if counts['waiting']:
+            parts.append(f'{counts["waiting"]} waiting' + (' (paused)' if self.paused else ''))
+        if counts['failed']:
+            parts.append(f'{counts["failed"]} failed')
+        self.queue_summary.setText('  ·  '.join(parts))
+        self.pause_button.setIcon(theme.icon('mdi6.play' if self.paused else 'mdi6.pause',
+                                             theme.ACCENT if self.paused else theme.TEXT))
+        self.pause_button.setToolTip('Resume queue' if self.paused else 'Pause queue (running downloads finish)')
+
+    def pump(self):
+        """Start waiting jobs until the parallel-download limit is reached."""
+        if self.paused:
+            self._update_queue_ui()
             return
-        self.active = True
-        self.stopping = False
-        self.runner.cancelled.clear()
-        self.start_button.configure(state='disabled')
-        self.cancel_button.configure(state='normal')
-        threading.Thread(target=self._queue_worker, daemon=True).start()
-
-    def _queue_worker(self):
-        for job in self.jobs[:]:
-            if self.stopping:
+        limit = self.concurrency_box.currentIndex() + 1
+        for job in self.jobs:
+            if len(self.runners) >= limit:
                 break
-            if job['status'] not in ('Waiting', 'Failed', 'Cancelled'):
-                continue
-            self.emit('job_status', job, 'Downloading')
-            self.emit('begin', job['url'])
-            result = self.runner.run(job['url'], job['options'])
-            self.emit('job_status', job, {'done': 'Done', 'failed': 'Failed', 'cancelled': 'Cancelled'}[result])
-            self.emit('end', result)
-            if result == 'cancelled':
-                break
-        self.emit('queue_end')
+            if job['status'] == 'waiting':
+                self._start_job(job)
+        self._update_queue_ui()
 
-    def cancel_current(self):
-        if self.active:
-            self.stopping = True
-            self.runner.cancel()
-            self.status_var.set('Stopping download…')
+    def _start_job(self, job: dict):
+        runner = DownloadRunner(job['id'], self.emit)
+        self.runners[job['id']] = runner
+        job.update(status='downloading', percent=0.0, detail='Preparing…', stage='Starting', error='')
+        self._update_card(job)
+        self.write_log(f'Starting: {job["title"]}')
+
+        def work():
+            result = runner.run(job['url'], job['options'], job.get('sizes'))
+            self.emit('finished', job['id'], result)
+        threading.Thread(target=work, daemon=True).start()
+        self._update_queue_ui()
+
+    def _job(self, job_id: str) -> dict | None:
+        return next((j for j in self.jobs if j['id'] == job_id), None)
+
+    def job_action(self, action: str, job_id: str):
+        job = self._job(job_id)
+        if not job:
+            return
+        if action == 'cancel' and job_id in self.runners:
+            self.runners[job_id].cancel()
+            job['detail'] = 'Stopping…'
+            self._update_card(job)
+        elif action == 'retry':
+            job.update(status='waiting', percent=0.0, detail='', error='')
+            self._update_card(job)
+            self.save_jobs()
+            self.pump()
+        elif action == 'start' and job['status'] == 'waiting':
+            self._start_job(job)
+        elif action == 'remove' and job['status'] != 'downloading':
+            self.jobs.remove(job)
+            widget = self.cards.pop(job_id, None)
+            if widget:
+                widget.deleteLater()
+            self.save_jobs()
+            self._update_queue_ui()
+        elif action in ('open', 'reveal'):
+            existing = [p for p in job.get('paths') or [] if Path(p).exists()]
+            if existing:
+                open_path(existing[0], reveal=action == 'reveal' or len(existing) > 1)
+            else:
+                folder = Path(job['options'].get('folder') or self.settings['folder']).expanduser()
+                if folder.exists():
+                    open_path(str(folder))
+                self.statusBar().showMessage('The file was moved or deleted — opened the download folder.', 5000)
+
+    def toggle_pause(self):
+        self.paused = not self.paused
+        if not self.paused:
+            self.statusBar().clearMessage()
+        self.pump()
+
+    def clear_finished(self):
+        for job in [j for j in self.jobs if j['status'] == 'done']:
+            self.jobs.remove(job)
+            widget = self.cards.pop(job['id'], None)
+            if widget:
+                widget.deleteLater()
+        self.save_jobs()
+        self._update_queue_ui()
+
+    def save_jobs(self):
+        keep = ('id', 'url', 'title', 'thumb', 'options', 'sizes', 'status', 'percent', 'detail',
+                'paths', 'summary', 'added', 'error')
+        out = []
+        for job in self.jobs:
+            item = {k: job.get(k) for k in keep}
+            if item['status'] == 'downloading':
+                item['status'] = 'waiting'
+            out.append(item)
+        finished = [j for j in out if j['status'] == 'done']
+        if len(finished) > HISTORY_LIMIT:
+            drop = {j['id'] for j in finished[:len(finished) - HISTORY_LIMIT]}
+            out = [j for j in out if j['id'] not in drop]
+        try:
+            save_queue(out)
+        except OSError as exc:
+            self.write_log(f'Queue not saved: {exc}')
+
+    def _finish_job(self, job_id: str, outcome: dict):
+        self.runners.pop(job_id, None)
+        job = self._job(job_id)
+        if not job:
+            self.pump()
+            return
+        result = outcome['result']
+        job['status'] = result
+        job['stage'] = None
+        job['paths'] = outcome['paths']
+        if outcome.get('title') and job['title'] == job['url']:
+            job['title'] = outcome['title']
+        if result == 'done':
+            job['percent'] = 100.0
+            sizes = [Path(p).stat().st_size for p in outcome['paths'] if Path(p).exists()]
+            if outcome['note'] and not sizes:
+                job['detail'] = outcome['note']
+            elif len(sizes) > 1:
+                job['detail'] = f'Completed  ·  {len(sizes)} files  ·  {human_bytes(sum(sizes))}'
+            elif sizes:
+                job['detail'] = f'Completed  ·  {human_bytes(sizes[0])}  ·  {Path(outcome["paths"][0]).suffix[1:].upper()}'
+            else:
+                job['detail'] = 'Completed'
+            if is_audio_job(job['options']) and sizes:
+                missing = outcome.get('missing_art', 0)
+                job['detail'] += ('  ·  album art ✓' if not missing else
+                                  f'  ·  ⚠ no album art in {missing} file{"s" if missing > 1 else ""}')
+            self.write_log(f'Finished: {job["title"]}')
+            if not self.isActiveWindow():
+                notify('Download complete', job['title'])
+        elif result == 'failed':
+            error = (outcome.get('error') or 'Unknown error').replace('[youtube] ', '')
+            job['error'] = error
+            job['detail'] = 'Failed — ' + friendly_error(error)
+            self.write_log(f'Failed: {job["title"]}: {error}')
+            if not self.isActiveWindow():
+                notify('Download failed', job['title'])
+        else:
+            job['detail'] = 'Cancelled — Retry resumes the partial download'
+            self.write_log(f'Cancelled: {job["title"]}')
+        self._update_card(job)
+        self.save_jobs()
+        self.pump()
+
+    # ------------------------------------------------------------------ events
 
     def emit(self, *event):
-        self.messages.put(event)
+        self.bus.event.emit(event)
 
-    def drain(self):
-        try:
-            for _ in range(160):
-                msg = self.messages.get_nowait()
-                kind = msg[0]
-                if kind == 'preview_info':
-                    self._apply_preview(*msg[1:])
-                elif kind == 'preview_error':
-                    generation, error = msg[1:]
-                    if generation == self.preview_generation:
-                        self._preview_loading(False)
-                        self.format_help_var.set('Automatic is available. Select Preview video to try again.')
-                        self.preview_title_var.set('Could not load preview')
-                        self.preview_meta_var.set(error[:250])
-                elif kind == 'thumbnail':
-                    generation, data = msg[1:]
-                    if generation == self.preview_generation and Image is not None:
-                        try:
-                            img = Image.open(io.BytesIO(data)).convert('RGB')
-                            img.thumbnail((240, 135))
-                            self.preview_photo = ImageTk.PhotoImage(img)
-                            self.thumbnail_label.configure(image=self.preview_photo, text='')
-                        except Exception as exc:
-                            self.write_log(f'Cannot display thumbnail: {exc}')
-                elif kind == 'job_status':
-                    job, status = msg[1:]
-                    job['status'] = status
-                    self.refresh_jobs()
-                elif kind == 'begin':
-                    self.progress['value'] = 0
-                    self.percent_var.set('0.0%')
-                    self.bytes_var.set('Downloaded: —')
-                    self.speed_var.set('Speed: —     ETA: —')
-                    self.status_var.set('Downloading ' + msg[1][:85])
-                    self.write_log('Starting: ' + msg[1])
-                elif kind == 'progress':
-                    p = msg[1]
-                    self.progress['value'] = p['percent']
-                    self.percent_var.set(f'{p["percent"]:.1f}%')
-                    downloaded = human_bytes(p['downloaded'])
-                    total = ('~' if p['estimated'] else '') + human_bytes(p['total'])
-                    self.bytes_var.set(f'Downloaded: {downloaded}' +
-                                       (f' / {total}' if p['total'] is not None else ''))
-                    self.speed_var.set(f'Speed: {p["speed"]}     ETA: {p["eta"]}')
-                elif kind == 'log':
-                    self.write_log(msg[1])
-                elif kind == 'end':
-                    result = msg[1]
-                    self.status_var.set({'done': 'Download completed', 'failed': 'Download failed — check Activity log',
-                                         'cancelled': 'Download cancelled'}[result])
-                    if result == 'done':
-                        self.progress['value'] = 100
-                        self.percent_var.set('100%')
-                elif kind == 'queue_end':
-                    self.active = False
-                    self.start_button.configure(state='normal')
-                    self.cancel_button.configure(state='disabled')
-                    self.write_log('Queue finished')
-        except queue.Empty:
-            pass
-        self.root.after(100, self.drain)
-
-    def write_log(self, message):
-        at_bottom = self.log.yview()[1] >= 1
-        self.log.configure(state='normal')
-        self.log.insert('end', message + ('' if message.endswith('\n') else '\n'))
-        if int(self.log.index('end-1c').split('.')[0]) > 1100:
-            self.log.delete('1.0', '200.0')
-        if at_bottom:
-            self.log.see('end')
-        self.log.configure(state='disabled')
-
-    def clear_log(self):
-        self.log.configure(state='normal')
-        self.log.delete('1.0', 'end')
-        self.log.configure(state='disabled')
-
-    def close(self):
-        if self.active:
-            if not messagebox.askyesno('Quit MacTube?', 'Cancel your current download and quit?'):
+    def on_event(self, event: tuple):
+        kind = event[0]
+        if kind == 'progress':
+            job = self._job(event[1])
+            if job and job['status'] == 'downloading':
+                p = event[2]
+                job['percent'] = p['percent']
+                job['stage'] = p['stage']
+                job['detail'] = JobCard.progress_detail(p)
+                if p.get('title') and job['title'] == job['url']:
+                    job['title'] = p['title']
+                self._update_card(job)
+        elif kind == 'log':
+            job = self._job(event[1]) if event[1] else None
+            prefix = f'[{job["title"][:28]}] ' if job else ''
+            self.write_log(prefix + event[2])
+        elif kind == 'finished':
+            self._finish_job(event[1], event[2])
+        elif kind == 'image':
+            gen, url, data = event[1:]
+            pixmap = pixmap_from_bytes(data)
+            if pixmap is None:
                 return
-            self.stopping = True
-            self.runner.cancel()
-        self.persist()
-        self.root.destroy()
+            self.images[url] = pixmap
+            if gen is not None and gen == self.preview_gen:
+                self.preview_thumb = url
+                self.thumb.set_loading(False)
+                self.thumb.set_image(pixmap)
+                if self.info and not self.preview_playlist:
+                    self.thumb.set_badge(human_duration(self.info.get('duration')))
+            for job in self.jobs:
+                if job.get('thumb') == url and job['id'] in self.cards:
+                    self.cards[job['id']].thumb.set_image(pixmap)
+        elif kind in ('quick', 'info', 'preview_error'):
+            if event[1] != self.preview_gen:
+                return
+            if kind == 'quick':
+                self.quick = event[2]
+                self._apply_quick(event[2])
+            elif kind == 'info':
+                self._apply_info(event[2])
+            else:
+                self._apply_preview_error(event[2])
+
+    def write_log(self, message: str):
+        stamp = datetime.now().strftime('%H:%M:%S')
+        self.log.appendPlainText(f'{stamp}  {message}')
+
+    # ------------------------------------------------------------------ misc actions
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, 'Choose download folder', self.settings['folder'])
+        if folder:
+            self.settings['folder'] = folder
+            self._set_folder_label()
+            self.save_timer.start()
+            self._update_summary()
+
+    def open_folder(self):
+        target = Path(self.settings['folder']).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        open_path(str(target))
+
+    def _check_dependencies(self):
+        missing = missing_dependencies_cached(refresh=True)
+        if missing:
+            self.banner_text.setText(f'<b>{" and ".join(missing)} not found.</b> Install with Homebrew: '
+                                     '<code>brew install yt-dlp ffmpeg</code> — then restart MacTube.')
+            self.banner.show()
+            self.write_log('Missing: ' + ', '.join(missing))
+
+    def closeEvent(self, event):  # noqa: N802
+        if self.runners:
+            answer = QMessageBox.question(
+                self, 'Quit MacTube?',
+                f'{len(self.runners)} download(s) still running. Quit anyway?\n\n'
+                'They’ll be kept in the list and resume next time.')
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
+            for runner in list(self.runners.values()):
+                runner.cancel()
+        self._save_settings()
+        self.save_jobs()
+        self.qsettings.setValue('geometry', self.saveGeometry())
+        event.accept()
+
+
+_missing_cache: list[str] | None = None
+
+
+def missing_dependencies_cached(refresh: bool = False) -> list[str]:
+    global _missing_cache
+    if refresh or _missing_cache is None:
+        _missing_cache = missing_dependencies()
+    return _missing_cache
+
+
+def friendly_error(error: str) -> str:
+    lower = error.lower()
+    if 'sign in to confirm' in lower or 'bot' in lower:
+        return 'YouTube asked for a sign-in check. Try again later or update yt-dlp.'
+    if 'private video' in lower:
+        return 'This video is private.'
+    if 'video unavailable' in lower or 'not available' in lower:
+        return 'This video is unavailable.'
+    if 'requested format is not available' in lower:
+        return 'That quality isn’t available — choose another one.'
+    if 'http error 403' in lower or 'forbidden' in lower:
+        return 'YouTube refused the request (403). Retry; if it keeps happening, run: brew upgrade yt-dlp'
+    if 'no space left' in lower:
+        return 'The disk is full.'
+    if 'unable to download' in lower or 'timed out' in lower or 'connection' in lower:
+        return 'Network problem — check your connection and retry.'
+    return error[:160]
+
+
+def main():
+    QApplication.setApplicationName('MacTube Pro')
+    QApplication.setOrganizationName('MacTube')
+    app = QApplication(sys.argv)
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    theme.apply_theme(app, theme.write_assets(APP_DIR))
+    app.setWindowIcon(app_icon())
+    window = MacTube()
+    window.show()
+    window.raise_()
+    return app.exec()
 
 
 if __name__ == '__main__':
     try:
-        root = tk.Tk()
-        MacTube(root)
-        root.mainloop()
+        sys.exit(main())
     except Exception:
         report = traceback.format_exc()
-        target = Path.home() / 'mactube-startup-error.log'
-        target.write_text(report, encoding='utf-8')
+        (Path.home() / 'mactube-startup-error.log').write_text(report, encoding='utf-8')
         print(report, file=sys.stderr)
         raise
