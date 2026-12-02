@@ -12,6 +12,8 @@ Music files get album art automatically, and MP4s play in QuickTime.
 ![Python 3.13](https://img.shields.io/badge/python-3.13-blue.svg)
 ![Built with Qt](https://img.shields.io/badge/UI-PySide6%20(Qt)-41cd52.svg)
 
+**[Download for macOS](https://github.com/sandeep-petwal/MacTube/releases/latest)** · [Installation instructions](#download-for-mac)
+
 <img src="docs/screenshots/main.png" alt="MacTube Pro main window: video preview, quality options with file sizes, and a list of parallel downloads" width="900">
 
 </div>
@@ -20,7 +22,10 @@ Music files get album art automatically, and MP4s play in QuickTime.
 
 ## Download for Mac
 
-Open [GitHub Releases](https://github.com/sandeep-petwal/MacTube/releases/latest) and download the DMG for your Mac. Choose **arm64** for Apple silicon or **x86_64** for Intel. Open the disk image and drag MacTube Pro into Applications. The disk image includes Python and the download tools. Builds use a local signature and macOS may require approval under System Settings → Privacy & Security on first launch.
+1. Open the [latest release](https://github.com/sandeep-petwal/MacTube/releases/latest). Under **Assets**, choose the DMG ending in `arm64.dmg` for Apple silicon or `x86_64.dmg` for Intel. You can check your chip in **Apple menu → About This Mac**.
+2. Open the DMG, drag **MacTube Pro** into **Applications**, and launch it. Python and the download tools are included.
+
+MacTube uses an ad-hoc signature. On first launch, macOS may ask you to approve the app in **System Settings → Privacy & Security**.
 
 ## Features
 
