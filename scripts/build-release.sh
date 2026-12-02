@@ -22,10 +22,14 @@ fetch https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos "$t
 fetch "https://github.com/denoland/deno/releases/download/v2.6.0/deno-$deno_arch-apple-darwin.zip" "$work/deno.zip"
 unzip -q "$work/deno.zip" -d "$tools"
 # Link LAME statically so MP3 export works without Homebrew on the user's Mac.
-brew list lame >/dev/null 2>&1 || brew install lame
-mkdir -p "$work/lame/lib"
-cp "$(brew --prefix lame)/lib/libmp3lame.a" "$work/lame/lib/"
-ln -s "$(brew --prefix lame)/include" "$work/lame/include"
+fetch https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz "$work/lame.tar.gz"
+tar xf "$work/lame.tar.gz" -C "$work"
+(
+    cd "$work/lame-3.100"
+    ./configure --prefix="$work/lame" --disable-shared --enable-static --disable-frontend --disable-decoder --build="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
+    make -j"$(sysctl -n hw.ncpu)"
+    make install
+)
 fetch https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz "$work/ffmpeg.tar.xz"
 tar xf "$work/ffmpeg.tar.xz" -C "$work"
 (
