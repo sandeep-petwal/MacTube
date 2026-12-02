@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Save YouTube videos, music and playlists on your Mac. Preview file sizes, choose a quality and download with MacTube Pro, free for Apple silicon and Intel Macs.">
+<title>MacTube Pro — Free YouTube Downloader for Mac</title>
+<link rel="canonical" href="https://sandeep-petwal.github.io/MacTube/">
+<link rel="icon" type="image/png" sizes="48x48" href="assets/favicon.png">
+<link rel="icon" type="image/svg+xml" sizes="any" href="assets/favicon.svg">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<meta name="theme-color" content="#141416">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="MacTube Pro">
+<meta property="og:title" content="MacTube Pro — Free YouTube Downloader for Mac">
+<meta property="og:description" content="Save YouTube videos, music and playlists on your Mac. Preview file sizes, choose a quality and download with MacTube Pro, free for Apple silicon and Intel Macs.">
+<meta property="og:url" content="https://sandeep-petwal.github.io/MacTube/">
+<meta property="og:image" content="https://sandeep-petwal.github.io/MacTube/assets/social-preview.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="MacTube Pro for macOS with its video download window">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="MacTube Pro — Free YouTube Downloader for Mac">
+<meta name="twitter:description" content="Save YouTube videos, music and playlists on your Mac. Preview file sizes, choose a quality and download with MacTube Pro, free for Apple silicon and Intel Macs.">
+<meta name="twitter:image" content="https://sandeep-petwal.github.io/MacTube/assets/social-preview.png">
+<meta name="twitter:image:alt" content="MacTube Pro for macOS with its video download window">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "MacTube Pro",
+  "url": "https://sandeep-petwal.github.io/MacTube/",
+  "operatingSystem": "macOS",
+  "applicationCategory": "MultimediaApplication",
+  "description": "Save YouTube videos, music and playlists on your Mac. Preview file sizes, choose a quality and download with MacTube Pro, free for Apple silicon and Intel Macs.",
+  "downloadUrl": "https://github.com/sandeep-petwal/MacTube/releases/latest",
+  "image": "https://sandeep-petwal.github.io/MacTube/assets/social-preview.png",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  }
+}
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="bar"><a class="brand" href="#top"><span class="mark" aria-hidden="true">▶</span>MacTube Pro</a><nav aria-label="Main navigation"><a href="#install">Installation</a><a href="https://github.com/sandeep-petwal/MacTube">GitHub</a></nav></div></header>
+<main id="top">
+<section class="intro">
+<h1>YouTube downloads.<br><em>Made for Mac.</em></h1>
+<p>Save videos, music and playlists in the quality you choose.<br class="wide"> Preview file sizes before you download.</p>
+<a class="button" href="https://github.com/sandeep-petwal/MacTube/releases/latest">Download for macOS</a>
+<small>Free and open source · Apple silicon &amp; Intel</small>
+</section>
+<section class="gallery" aria-label="Explore MacTube Pro">
+<div class="stage"><img id="screen" src="screenshots/main.png" width="1600" height="890" alt="MacTube video preview with quality choices and a parallel download queue"></div>
+<div class="controls" aria-label="Screenshot selection">
+<button type="button" aria-pressed="true" data-file="main" data-alt="MacTube video preview with quality choices and a parallel download queue">Video</button>
+<button type="button" aria-pressed="false" data-file="audio" data-alt="Audio download settings for saving music with album art">Audio</button>
+<button type="button" aria-pressed="false" data-file="playlist" data-alt="Playlist picker for choosing individual videos to download">Playlists</button>
+</div>
+</section>
+<section id="install"><h2>Get MacTube Pro</h2><div><p>Open the <a href="https://github.com/sandeep-petwal/MacTube/releases/latest">latest release</a> and choose the disk image for your Mac. Use <strong>arm64</strong> for Apple silicon or <strong>x86_64</strong> for Intel. Find your chip in Apple menu → About This Mac.</p><p>Open the DMG and drag MacTube Pro into Applications. Python and the download tools are included.</p><details><summary>First time opening the app?</summary><p>MacTube uses an ad-hoc signature. If macOS asks for approval, open System Settings → Privacy &amp; Security and review the prompt for MacTube Pro.</p></details></div></section>
+</main>
+<footer><b>MacTube Pro</b><a href="https://github.com/sandeep-petwal/MacTube/blob/main/LICENSE">MIT license</a></footer>
+<script>
+const screenImage = document.querySelector('#screen');
+const buttons = document.querySelectorAll('.controls button');
+for (const button of buttons) {
+  button.addEventListener('click', () => {
+    screenImage.src = 'screenshots/' + button.dataset.file + '.png';
+    screenImage.alt = button.dataset.alt;
+    for (const option of buttons) option.setAttribute('aria-pressed', String(option === button));
+  });
+}
+</script>
+</body>
+</html>
