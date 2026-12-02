@@ -1256,6 +1256,10 @@ def friendly_error(error: str) -> str:
 
 
 def main():
+    if getattr(sys, 'frozen', False):
+        import os
+        tools = Path(sys.executable).parent / 'tools'
+        os.environ['PATH'] = f"{tools}:{os.environ.get('PATH', '/usr/bin:/bin')}"
     QApplication.setApplicationName('MacTube Pro')
     QApplication.setOrganizationName('MacTube')
     app = QApplication(sys.argv)
