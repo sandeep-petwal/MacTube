@@ -18,6 +18,10 @@ Music files get album art automatically, and MP4s play in QuickTime.
 
 ---
 
+## Download for Mac
+
+Open [GitHub Releases](https://github.com/sandeep-petwal/MacTube/releases/latest) and download the DMG for your Mac. Choose **arm64** for Apple silicon or **x86_64** for Intel. Open the disk image and drag MacTube Pro into Applications. The disk image includes Python and the download tools. Builds use a local signature and macOS may require approval under System Settings → Privacy & Security on first launch.
+
 ## Features
 
 **Preview before you download**
@@ -154,3 +158,7 @@ MacTube is a personal tool for downloading media **you have the right to downloa
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org), which do the downloading and conversion.
 - [Qt for Python (PySide6)](https://doc.qt.io/qtforpython-6/) for the interface, and [QtAwesome](https://github.com/spyder-ide/qtawesome) with [Material Design Icons](https://pictogrammers.com/library/mdi/) for the icons.
 - The screenshots show [Blender Studio](https://studio.blender.org) open movies (*Sprite Fright*, *Spring*, *Coffee Run*, *Caminandes 3*, *The Daily Dweebs*), licensed under [Creative Commons Attribution](https://creativecommons.org/licenses/by/4.0/) © Blender Foundation.
+
+## Publishing updates
+
+From the tested commit, run `git tag v1.0.1 && git push origin v1.0.1`, replacing the example version with a new version. Follow **Actions → Release MacTube**. Once both Mac builds succeed, the workflow publishes both disk images on GitHub Releases. Failed jobs can be rerun from the Actions run.
