@@ -113,6 +113,16 @@ def valid_url(url: str) -> bool:
         return False
 
 
+def direct_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        return (parsed.scheme in ('http', 'https') and bool(parsed.hostname)
+                and parsed.hostname.lower() not in YOUTUBE_HOSTS
+                and parsed.username is None and not any(ch.isspace() for ch in url))
+    except ValueError:
+        return False
+
+
 def playlist_kind(url: str) -> str:
     """'playlist' for a pure playlist link, 'both' for a video inside a playlist, else 'video'."""
     try:

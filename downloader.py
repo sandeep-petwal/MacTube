@@ -37,6 +37,22 @@ def missing_dependencies() -> list[str]:
     return [p for p in ('yt-dlp', 'ffmpeg') if not shutil.which(p)]
 
 
+def subtitle_failure(job: dict) -> str | None:
+    """Recognize subtitle download errors, including jobs restored from disk."""
+    options = job.get('options') or {}
+    if job.get('status') != 'failed' or options.get('direct') or not options.get('subtitles'):
+        return None
+    error = job.get('error') or ''
+    match = re.search(r"unable to download (?:video )?subtitles(?: for ['\"]([^'\"]+)['\"])?",
+                      error, re.IGNORECASE)
+    if not match:
+        return None
+    language = match[1] or options.get('language')
+    label = f'Subtitles ({language})' if language else 'Subtitles'
+    reason = 'Too many requests (429)' if '429' in error else 'Download failed'
+    return f'{label} · {reason}'
+
+
 def clean_language(lang: str | None) -> str:
     lang = (lang or 'en').strip()
     return lang if re.fullmatch(r'[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*', lang) else 'en'
@@ -293,14 +309,15 @@ class DownloadRunner:
         self.process: subprocess.Popen | None = None
         self.lock = threading.Lock()
         self.cancelled = threading.Event()
+        self.paused = False
 
     def run(self, url: str, options: dict, sizes: dict | None = None) -> dict:
         tracker = ProgressTracker(sizes)
-        PATHS_DIR.mkdir(parents=True, exist_ok=True)
         paths_file = PATHS_DIR / f'{self.job_id}.txt'
-        paths_file.unlink(missing_ok=True)
         result = 'failed'
         try:
+            PATHS_DIR.mkdir(parents=True, exist_ok=True)
+            paths_file.unlink(missing_ok=True)
             Path(options['folder']).expanduser().mkdir(parents=True, exist_ok=True)
             cmd = build_command(url, options, paths_file)
             self.emit('log', self.job_id, '$ ' + ' '.join(cmd[:1] + ['…', cmd[-1]]))
@@ -310,8 +327,10 @@ class DownloadRunner:
                                        start_new_session=True)
             with self.lock:
                 self.process = process
-            if self.cancelled.is_set():
-                self._terminate()
+                if self.cancelled.is_set():
+                    self._terminate()
+                elif self.paused:
+                    self._signal_group(signal.SIGSTOP)
             assert process.stdout is not None
             last_emit = 0.0
             for raw in process.stdout:
@@ -342,24 +361,44 @@ class DownloadRunner:
                 self.process = None
         try:
             paths = [p for p in paths_file.read_text(encoding='utf-8').splitlines() if p.strip()]
+            paths_file.unlink(missing_ok=True)
         except OSError:
             paths = []
-        paths_file.unlink(missing_ok=True)
         missing_art = []
         if result == 'done' and is_audio_job(options):
             missing_art = [p for p in paths if Path(p).exists() and not has_cover_art(p)]
             for p in missing_art:
                 self.emit('log', self.job_id, f'WARNING: no cover art embedded in {Path(p).name}')
+        retryable = bool(re.search(
+            r'HTTP Error (?:408|429|500|502|503|504)\b|timed out|temporary failure|'
+            r'connection (?:reset|refused|aborted)|remote end closed|network is unreachable',
+            tracker.error or '', re.IGNORECASE))
         return {'result': result, 'paths': paths, 'error': tracker.error, 'note': tracker.note,
+                'retryable': retryable,
                 'title': tracker.title, 'missing_art': len(missing_art)}
 
-    def _terminate(self):
+    def _signal_group(self, sig):
         process = self.process
         if process and process.poll() is None:
             try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                process.terminate()
+                os.killpg(process.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    def _terminate(self):
+        self._signal_group(signal.SIGTERM)
+        if self.paused:
+            self._signal_group(signal.SIGCONT)
+
+    def pause(self):
+        with self.lock:
+            self.paused = True
+            self._signal_group(signal.SIGSTOP)
+
+    def resume(self):
+        with self.lock:
+            self.paused = False
+            self._signal_group(signal.SIGCONT)
 
     def cancel(self):
         self.cancelled.set()

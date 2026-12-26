@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QDial
                                QVBoxLayout, QWidget)
 
 import theme
+from downloader import subtitle_failure
 from preview import human_bytes, human_duration, size_text
 
 
@@ -258,7 +259,7 @@ class Chip(QPushButton):
 
 
 STATUS_TEXT = {'waiting': 'Waiting', 'downloading': 'Downloading', 'done': 'Completed',
-               'failed': 'Failed', 'cancelled': 'Cancelled'}
+               'paused': 'Paused', 'pausing': 'Pausing…', 'failed': 'Failed', 'cancelled': 'Cancelled'}
 
 
 def eta_text(seconds) -> str:
@@ -279,7 +280,7 @@ class JobCard(QFrame):
         outer.setContentsMargins(10, 10, 8, 10)
         outer.setSpacing(12)
         self.thumb = Thumbnail(104, 7, 'mdi6.playlist-play' if job['options'].get('playlist')
-                               else 'mdi6.play-box-outline')
+                               else 'mdi6.file-outline' if job['options'].get('direct') else 'mdi6.play-box-outline')
         outer.addWidget(self.thumb, 0, Qt.AlignTop)
 
         body = QVBoxLayout()
@@ -297,6 +298,8 @@ class JobCard(QFrame):
         self.status = ElidedLabel('', None)
         self.status.setStyleSheet('font-size: 12px;')
         body.addWidget(self.status)
+        self.skip_subtitles = button('Continue without subtitles', lambda: self._act('skip_subtitles'))
+        body.addWidget(self.skip_subtitles, 0, Qt.AlignLeft)
         outer.addLayout(body, 1)
 
         self.actions = QHBoxLayout()
@@ -307,6 +310,8 @@ class JobCard(QFrame):
             'reveal': tool('mdi6.folder-search-outline', 'Show in Finder', lambda: self._act('reveal')),
             'retry': tool('mdi6.refresh', 'Retry', lambda: self._act('retry'), theme.TEXT),
             'start': tool('mdi6.play', 'Start now', lambda: self._act('start'), theme.TEXT),
+            'pause': tool('mdi6.pause', 'Pause download', lambda: self._act('pause'), theme.TEXT),
+            'resume': tool('mdi6.play', 'Resume download', lambda: self._act('resume'), theme.TEXT),
             'cancel': tool('mdi6.stop-circle-outline', 'Cancel download', lambda: self._act('cancel'), theme.RED),
             'remove': tool('mdi6.close', 'Remove from list', lambda: self._act('remove')),
         }
@@ -330,7 +335,8 @@ class JobCard(QFrame):
             for widget in (self, self.bar):
                 widget.setProperty('status', status)
                 repolish(widget)
-            visible = {'waiting': ('start', 'remove'), 'downloading': ('cancel',),
+            visible = {'waiting': ('start', 'remove'), 'downloading': ('pause', 'cancel'),
+                       'paused': ('resume', 'remove') if job['options'].get('direct') else ('resume', 'cancel'), 'pausing': (),
                        'done': ('open', 'reveal', 'remove'), 'failed': ('retry', 'remove'),
                        'cancelled': ('retry', 'remove')}[status]
             for name, btn in self._buttons.items():
@@ -339,7 +345,9 @@ class JobCard(QFrame):
                 self._buttons['open'].hide()
         color = theme.STATUS_COLORS.get(status, theme.MUTED)
         self.status.setStyleSheet(f'font-size: 12px; color: {color};')
-        self.status.setText(job.get('detail') or STATUS_TEXT[status])
+        subtitle_error = subtitle_failure(job)
+        self.skip_subtitles.setVisible(bool(subtitle_error))
+        self.status.setText(subtitle_error or job.get('detail') or STATUS_TEXT[status])
         self.bar.setVisible(status in ('downloading', 'waiting') or job.get('percent', 0) > 0)
 
     @staticmethod

@@ -27,8 +27,9 @@ from datetime import datetime
 
 import theme
 from config import (APP_DIR, AUDIO_FORMATS, HEIGHTS, SUB_LANGUAGES, VIDEO_FORMATS, load_queue,
-                    load_settings, playlist_kind, save_queue, save_settings, valid_url)
-from downloader import DownloadRunner, is_audio_job, missing_dependencies
+                    load_settings, playlist_kind, save_queue, save_settings, valid_url, direct_url)
+from direct_download import DirectRunner, file_name
+from downloader import DownloadRunner, is_audio_job, missing_dependencies, subtitle_failure
 from preview import (best_audio, describe_formats, format_sizes, human_bytes, human_count,
                      human_duration, inspect_video, load_image, playlist_entries, quality_choices,
                      quick_info, size_text, thumbnail_url)
@@ -97,7 +98,7 @@ class MacTube(QMainWindow):
         # Queue state.
         self.jobs: list[dict] = []
         self.cards: dict[str, JobCard] = {}
-        self.runners: dict[str, DownloadRunner] = {}
+        self.runners: dict[str, DownloadRunner | DirectRunner] = {}
         self.images: dict[str, object] = {}       # thumbnail url -> QPixmap
         self.paused = False
 
@@ -171,10 +172,10 @@ class MacTube(QMainWindow):
         link_icon.setPixmap(theme.icon('mdi6.link-variant', theme.MUTED).pixmap(20, 20))
         row.addWidget(link_icon)
         self.url_edit = QLineEdit(objectName='urlEdit')
-        self.url_edit.setPlaceholderText('Paste a YouTube video, Short or playlist link…')
+        self.url_edit.setPlaceholderText('Paste a YouTube link or direct file URL…')
         self.url_edit.setClearButtonEnabled(True)
         self.url_edit.textChanged.connect(self._url_changed)
-        self.url_edit.returnPressed.connect(self.preview)
+        self.url_edit.returnPressed.connect(self._submit_url)
         self.url_edit.installEventFilter(self)
         row.addWidget(self.url_edit, 1)
         row.addWidget(button('Paste', self.paste, icon_name='mdi6.content-paste',
@@ -200,7 +201,8 @@ class MacTube(QMainWindow):
         body.setSpacing(12)
         body.addWidget(self._build_preview_card())
         body.addWidget(self._build_playlist_card())
-        body.addWidget(self._build_format_card())
+        self.format_card = self._build_format_card()
+        body.addWidget(self.format_card)
         body.addWidget(self._build_options_card())
         body.addStretch()
         scroll.setWidget(content)
@@ -326,11 +328,11 @@ class MacTube(QMainWindow):
         row.addWidget(tool('mdi6.open-in-new', 'Open folder in Finder', self.open_folder))
         layout.addLayout(row)
 
-        divider = QFrame(objectName='divider')
-        layout.addSpacing(4)
-        layout.addWidget(divider)
-        layout.addSpacing(2)
-        layout.addWidget(section('Extras'))
+        self.extras_panel = QWidget()
+        extras_layout = QVBoxLayout(self.extras_panel)
+        extras_layout.setContentsMargins(0, 0, 0, 0)
+        extras_layout.addWidget(QFrame(objectName='divider'))
+        extras_layout.addWidget(section('Extras'))
         grid = QGridLayout()
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(10)
@@ -355,7 +357,8 @@ class MacTube(QMainWindow):
         self.archive_box = QCheckBox('Skip videos I already downloaded')
         self.archive_box.setToolTip('Remembers every downloaded video ID in ~/.mactube-pro/download-archive.txt')
         grid.addWidget(self.archive_box, 2, 0, 1, 2)
-        layout.addLayout(grid)
+        extras_layout.addLayout(grid)
+        layout.addWidget(self.extras_panel)
         for box in (self.subs_box, self.embed_box, self.thumb_box, self.meta_box, self.archive_box):
             box.toggled.connect(self._options_changed)
         self.lang_box.currentTextChanged.connect(self._options_changed)
@@ -677,6 +680,18 @@ class MacTube(QMainWindow):
 
     def _update_summary(self, *_):
         url = self.url_edit.text().strip()
+        self.preview_button.setEnabled(valid_url(url) and self.preview_button.text() != 'Loading…')
+        direct = direct_url(url)
+        self.format_card.setVisible(not direct)
+        self.extras_panel.setVisible(not direct)
+        if direct:
+            self.kind_label.setText('Direct file')
+            self.video_title.setText(file_name(url))
+            self.video_meta.setText('Downloads the file as provided by the server.')
+            self.summary_title.setText('Direct download')
+            self.summary_detail.setText('Saves to ' + self.settings['folder'])
+            self.download_button.setEnabled(True)
+            return
         mode = self.settings['mode']
         fmt = self.settings['audio_format' if mode == 'audio' else 'video_format']
         size, exact, quality = self._selected_size()
@@ -720,6 +735,12 @@ class MacTube(QMainWindow):
     def _auto_preview(self):
         url = self.url_edit.text().strip()
         if valid_url(url) and url != self.preview_url:
+            self.preview()
+
+    def _submit_url(self):
+        if direct_url(self.url_edit.text().strip()):
+            self.download()
+        else:
             self.preview()
 
     def paste(self):
@@ -903,29 +924,34 @@ class MacTube(QMainWindow):
 
     def download(self):
         url = self.url_edit.text().strip()
-        if not valid_url(url) or not self.download_button.isEnabled():
+        direct = direct_url(url)
+        if not self.download_button.isEnabled():
             return
-        missing = missing_dependencies_cached(refresh=True)
+        missing = [] if direct else missing_dependencies_cached(refresh=True)
         if missing:
             QMessageBox.critical(self, 'Missing tools', 'Install them with Homebrew:\n\nbrew install yt-dlp ffmpeg'
                                  f'\n\nMissing: {", ".join(missing)}')
             return
-        options = self.options_snapshot()
+        options = {'direct': True, 'folder': self.settings['folder']} if direct else self.options_snapshot()
         for job in self.jobs:
-            if job['url'] == url and job['status'] in ('waiting', 'downloading') and job['options'] == options:
+            if job['url'] == url and job['status'] in ('waiting', 'downloading', 'paused', 'pausing') and job['options'] == options:
                 self.statusBar().showMessage('That download is already in the list.', 4000)
                 return
-        same_preview = self.preview_url == url and self.info is not None
-        title = (self.info or {}).get('title') if same_preview else None
-        if not title and self.quick and self.preview_url == url:
-            title = self.quick.get('title')
-        size, exact, quality = self._selected_size()
-        fmt = options['audio_format' if options['mode'] == 'audio' else 'video_format']
-        if options['playlist']:
-            n = len(options.get('playlist_items') or []) or (self.playlist_picker.list.count() if same_preview else 0)
-            summary = f'Playlist{f" · {n} videos" if n else ""} · {quality} · {fmt}'
+        if direct:
+            same_preview = False
+            title, summary = file_name(url), 'Direct file'
         else:
-            summary = f'{quality} · {fmt}' + (f' · {size_text(size, exact)}' if size and same_preview else '')
+            same_preview = self.preview_url == url and self.info is not None
+            title = (self.info or {}).get('title') if same_preview else None
+            if not title and self.quick and self.preview_url == url:
+                title = self.quick.get('title')
+            size, exact, quality = self._selected_size()
+            fmt = options['audio_format' if options['mode'] == 'audio' else 'video_format']
+            if options['playlist']:
+                n = len(options.get('playlist_items') or []) or (self.playlist_picker.list.count() if same_preview else 0)
+                summary = f'Playlist{f" · {n} videos" if n else ""} · {quality} · {fmt}'
+            else:
+                summary = f'{quality} · {fmt}' + (f' · {size_text(size, exact)}' if size and same_preview else '')
         job = {'id': uuid.uuid4().hex[:12], 'url': url, 'title': title or url, 'thumb': self.preview_thumb,
                'options': options, 'sizes': format_sizes(self.info) if same_preview and not options['playlist'] else {},
                'status': 'waiting', 'percent': 0.0, 'detail': '', 'paths': [], 'summary': summary,
@@ -947,7 +973,7 @@ class MacTube(QMainWindow):
             job.setdefault('options', {})
             job.setdefault('paths', [])
             job.setdefault('percent', 0.0)
-            if job.get('status') not in ('waiting', 'downloading', 'done', 'failed', 'cancelled'):
+            if job.get('status') not in ('waiting', 'downloading', 'paused', 'done', 'failed', 'cancelled'):
                 job['status'] = 'waiting'
             if job['status'] in ('downloading', 'waiting'):
                 job['status'] = 'waiting'
@@ -980,7 +1006,7 @@ class MacTube(QMainWindow):
 
     def _update_queue_ui(self):
         counts = {s: sum(1 for j in self.jobs if j['status'] == s)
-                  for s in ('waiting', 'downloading', 'done', 'failed')}
+                  for s in ('waiting', 'downloading', 'paused', 'done', 'failed')}
         self.count_label.setText(str(len(self.jobs)))
         self.downloads_stack.setCurrentIndex(1 if self.jobs else 0)
         parts = []
@@ -988,6 +1014,8 @@ class MacTube(QMainWindow):
             parts.append(f'{counts["downloading"]} active')
         if counts['waiting']:
             parts.append(f'{counts["waiting"]} waiting' + (' (paused)' if self.paused else ''))
+        if counts['paused']:
+            parts.append(f'{counts["paused"]} paused')
         if counts['failed']:
             parts.append(f'{counts["failed"]} failed')
         self.queue_summary.setText('  ·  '.join(parts))
@@ -1009,14 +1037,26 @@ class MacTube(QMainWindow):
         self._update_queue_ui()
 
     def _start_job(self, job: dict):
-        runner = DownloadRunner(job['id'], self.emit)
+        runner_type = DirectRunner if job['options'].get('direct') else DownloadRunner
+        runner = runner_type(job['id'], self.emit)
         self.runners[job['id']] = runner
         job.update(status='downloading', percent=0.0, detail='Preparing…', stage='Starting', error='')
         self._update_card(job)
         self.write_log(f'Starting: {job["title"]}')
 
         def work():
+            stopped = runner.stopped if isinstance(runner, DirectRunner) else runner.cancelled
+            retry_delays = (1, 3, 6)
             result = runner.run(job['url'], job['options'], job.get('sizes'))
+            for retry, delay in enumerate(retry_delays, 1):
+                if result['result'] != 'failed' or not result.get('retryable'):
+                    break
+                self.emit('retrying', job['id'], retry, len(retry_delays), delay)
+                if stopped.wait(delay):
+                    status = runner.stop_result if isinstance(runner, DirectRunner) else 'cancelled'
+                    result = {'result': status, 'paths': []}
+                    break
+                result = runner.run(job['url'], job['options'], job.get('sizes'))
             self.emit('finished', job['id'], result)
         threading.Thread(target=work, daemon=True).start()
         self._update_queue_ui()
@@ -1028,18 +1068,45 @@ class MacTube(QMainWindow):
         job = self._job(job_id)
         if not job:
             return
-        if action == 'cancel' and job_id in self.runners:
+        if action == 'cancel' and job['status'] == 'paused' and job_id not in self.runners:
+            job.update(status='cancelled', detail='Cancelled — Retry resumes the partial download')
+            self._update_card(job)
+            self.save_jobs()
+            self._update_queue_ui()
+        elif action == 'cancel' and job_id in self.runners:
             self.runners[job_id].cancel()
             job['detail'] = 'Stopping…'
             self._update_card(job)
-        elif action == 'retry':
+        elif action == 'pause' and job['status'] == 'downloading' and job_id in self.runners:
+            runner = self.runners[job_id]
+            job.update(status='pausing' if isinstance(runner, DirectRunner) else 'paused', detail='')
+            runner.pause()
+            self._update_card(job)
+            self.save_jobs()
+            self._update_queue_ui()
+        elif action == 'resume' and job['status'] == 'paused':
+            if job_id in self.runners:
+                self.runners[job_id].resume()
+                job.update(status='downloading', detail='Resuming…')
+            else:
+                job.update(status='waiting', detail='Queued to resume')
+            self._update_card(job)
+            self.save_jobs()
+            self.pump()
+        elif action in ('retry', 'skip_subtitles') and job['status'] in ('failed', 'cancelled'):
+            if action == 'skip_subtitles':
+                if not subtitle_failure(job):
+                    return
+                job['options'] = dict(job['options'], subtitles=False, embed_subtitles=False)
             job.update(status='waiting', percent=0.0, detail='', error='')
             self._update_card(job)
             self.save_jobs()
             self.pump()
         elif action == 'start' and job['status'] == 'waiting':
             self._start_job(job)
-        elif action == 'remove' and job['status'] != 'downloading':
+        elif action == 'remove' and job_id not in self.runners:
+            if job['options'].get('direct'):
+                DirectRunner(job_id, self.emit).discard(job['options']['folder'])
             self.jobs.remove(job)
             widget = self.cards.pop(job_id, None)
             if widget:
@@ -1077,6 +1144,8 @@ class MacTube(QMainWindow):
         out = []
         for job in self.jobs:
             item = {k: job.get(k) for k in keep}
+            if item['status'] == 'pausing':
+                item['status'] = 'paused'
             if item['status'] == 'downloading':
                 item['status'] = 'waiting'
             out.append(item)
@@ -1099,7 +1168,7 @@ class MacTube(QMainWindow):
         job['status'] = result
         job['stage'] = None
         job['paths'] = outcome['paths']
-        if outcome.get('title') and job['title'] == job['url']:
+        if outcome.get('title') and (job['options'].get('direct') or job['title'] == job['url']):
             job['title'] = outcome['title']
         if result == 'done':
             job['percent'] = 100.0
@@ -1122,10 +1191,13 @@ class MacTube(QMainWindow):
         elif result == 'failed':
             error = (outcome.get('error') or 'Unknown error').replace('[youtube] ', '')
             job['error'] = error
-            job['detail'] = 'Failed — ' + friendly_error(error)
+            message = error[:160] if job['options'].get('direct') else friendly_error(error)
+            job['detail'] = 'Failed — ' + message
             self.write_log(f'Failed: {job["title"]}: {error}')
             if not self.isActiveWindow():
                 notify('Download failed', job['title'])
+        elif result == 'paused':
+            job['detail'] = 'Paused'
         else:
             job['detail'] = 'Cancelled — Retry resumes the partial download'
             self.write_log(f'Cancelled: {job["title"]}')
@@ -1147,13 +1219,19 @@ class MacTube(QMainWindow):
                 job['percent'] = p['percent']
                 job['stage'] = p['stage']
                 job['detail'] = JobCard.progress_detail(p)
-                if p.get('title') and job['title'] == job['url']:
+                if p.get('title') and (job['options'].get('direct') or job['title'] == job['url']):
                     job['title'] = p['title']
                 self._update_card(job)
         elif kind == 'log':
             job = self._job(event[1]) if event[1] else None
             prefix = f'[{job["title"][:28]}] ' if job else ''
             self.write_log(prefix + event[2])
+        elif kind == 'retrying':
+            job = self._job(event[1])
+            if job and job['status'] == 'downloading':
+                _, _, retry, limit, delay = event
+                job.update(stage='Starting', detail=f'Retrying ({retry}/{limit}) in {delay}s…')
+                self._update_card(job)
         elif kind == 'finished':
             self._finish_job(event[1], event[2])
         elif kind == 'image':

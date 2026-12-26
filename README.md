@@ -50,7 +50,8 @@ MacTube uses an ad-hoc signature. On first launch, macOS may ask you to approve 
 
 **Downloads**
 - 1–4 downloads run in parallel, each with a single progress bar that never jumps backwards, plus speed and time left.
-- You can pause the queue, cancel one item, retry (which continues the partial download), open the file or show it in Finder.
+- Pause and resume individual downloads from their queue cards. Pause the queue to hold back new jobs.
+- Paste a direct HTTP or HTTPS file link and click **Download**. If the server supports resuming and can confirm the file is unchanged, MacTube continues from the saved bytes. Otherwise it starts the file again.
 - The list is saved when you quit, and unfinished downloads continue next time.
 - macOS notifications when a download finishes while MacTube is in the background.
 - Optional download history, so you don't download the same video twice.
